@@ -1,11 +1,14 @@
-"""Binance public data archive (data.binance.vision): perp funding history.
+"""Binance public data archive (data.binance.vision): perp funding + daily klines.
 
 Research ingestion only - static monthly CSV archives, no API keys, no
 order capability. The live API (fapi.binance.com) refuses some regions and
 retains limited history; the archive is complete from 2020-01 onward and is
 published per finished month (the running month is not available).
 
-File format (per month, zipped): calc_time,funding_interval_hours,last_funding_rate
+File formats (per month, zipped):
+- fundingRate: calc_time,funding_interval_hours,last_funding_rate
+- klines: open_time,open,high,low,close,volume,close_time,... (header row
+  present in recent months only)
 """
 from __future__ import annotations
 
@@ -59,6 +62,70 @@ def parse_funding_csv(text: str) -> list[tuple[str, float]]:
     return rows
 
 
+def parse_kline_csv(text: str) -> list[tuple[str, float, float]]:
+    """(UTC date, open, close) per daily kline row; header row optional."""
+    rows = []
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("open_time"):
+            continue
+        parts = line.split(",")
+        try:
+            day = datetime.fromtimestamp(int(parts[0]) / 1000, tz=timezone.utc)
+            open_, close = float(parts[1]), float(parts[4])
+        except (IndexError, ValueError) as exc:
+            raise ArchiveError(f"malformed kline row {line[:80]!r}") from exc
+        if not (open_ > 0 and close > 0):
+            raise ArchiveError(f"non-positive price in {line[:80]!r}")
+        rows.append((day.strftime("%Y-%m-%d"), open_, close))
+    return rows
+
+
+def _fetch_monthly(
+    client: httpx.Client, paths: list[tuple[str, str]], symbol: str, parse
+) -> list:
+    """Download month files in order; 404 before data starts is skipped, after is a gap."""
+    out: list = []
+    for month, path in paths:
+        try:
+            resp = client.get(path)
+        except httpx.HTTPError as exc:
+            raise ArchiveError(f"{path}: transport failure: {exc}") from exc
+        if resp.status_code == 404:
+            if out:
+                raise ArchiveError(f"{symbol}: archive gap at {month}")
+            continue
+        if resp.status_code != 200:
+            raise ArchiveError(f"{path}: HTTP {resp.status_code}")
+        try:
+            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                names = zf.namelist()
+                if len(names) != 1:
+                    raise ArchiveError(f"{path}: expected one CSV, got {names}")
+                out.extend(parse(zf.read(names[0]).decode("utf-8")))
+        except zipfile.BadZipFile as exc:
+            raise ArchiveError(f"{path}: corrupt zip") from exc
+    return out
+
+
+def fetch_perp_daily_klines(
+    symbol: str, start_month: str, end_month: str, client: httpx.Client | None = None
+) -> list[tuple[str, float, float]]:
+    """USD-M perpetual daily (date, open, close) between two months inclusive."""
+    owns = client is None
+    client = client or httpx.Client(base_url=ARCHIVE_BASE_URL, timeout=60.0)
+    try:
+        paths = [(m, f"/data/futures/um/monthly/klines/{symbol}/1d/{symbol}-1d-{m}.zip")
+                 for m in _months(start_month, end_month)]
+        rows = _fetch_monthly(client, paths, symbol, parse_kline_csv)
+    finally:
+        if owns:
+            client.close()
+    rows.sort()
+    if len({d for d, _, _ in rows}) != len(rows):
+        raise ArchiveError(f"{symbol}: duplicate perp kline dates")
+    return rows
+
+
 def fetch_funding_history(
     symbol: str,
     start_month: str,
@@ -73,29 +140,10 @@ def fetch_funding_history(
     """
     owns = client is None
     client = client or httpx.Client(base_url=ARCHIVE_BASE_URL, timeout=60.0)
-    events: list[tuple[str, float]] = []
     try:
-        for month in _months(start_month, end_month):
-            path = (f"/data/futures/um/monthly/fundingRate/{symbol}/"
-                    f"{symbol}-fundingRate-{month}.zip")
-            try:
-                resp = client.get(path)
-            except httpx.HTTPError as exc:
-                raise ArchiveError(f"{path}: transport failure: {exc}") from exc
-            if resp.status_code == 404:
-                if events:
-                    raise ArchiveError(f"{symbol}: archive gap at {month}")
-                continue
-            if resp.status_code != 200:
-                raise ArchiveError(f"{path}: HTTP {resp.status_code}")
-            try:
-                with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-                    names = zf.namelist()
-                    if len(names) != 1:
-                        raise ArchiveError(f"{path}: expected one CSV, got {names}")
-                    events.extend(parse_funding_csv(zf.read(names[0]).decode("utf-8")))
-            except zipfile.BadZipFile as exc:
-                raise ArchiveError(f"{path}: corrupt zip") from exc
+        paths = [(m, f"/data/futures/um/monthly/fundingRate/{symbol}/"
+                     f"{symbol}-fundingRate-{m}.zip") for m in _months(start_month, end_month)]
+        events = _fetch_monthly(client, paths, symbol, parse_funding_csv)
     finally:
         if owns:
             client.close()
