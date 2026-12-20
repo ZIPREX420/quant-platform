@@ -21,7 +21,7 @@ from quant_platform.portfolio.costs import COST_PRESETS, CostModel
 from quant_platform.portfolio.tsmom import TsmomConfig, apply_rebalance_band, target_weights
 
 __all__ = [
-    "COST_PRESETS", "CostModel", "MarketWindow", "Panel", "PortfolioBacktest",
+    "COST_PRESETS", "CostModel", "ExecutionStats", "MakerFirstExecution", "MarketWindow", "Panel", "PortfolioBacktest",
     "PortfolioBacktestError", "run_market_backtest", "run_tsmom_backtest",
     "run_weights_backtest", "summarize",
 ]
@@ -46,6 +46,8 @@ class Panel:
     opens: Mapping[str, tuple[float | None, ...]]
     closes: Mapping[str, tuple[float | None, ...]]
     volumes: Mapping[str, tuple[float | None, ...]] | None = None
+    highs: Mapping[str, tuple[float | None, ...]] | None = None
+    lows: Mapping[str, tuple[float | None, ...]] | None = None
 
     def __post_init__(self) -> None:
         n = len(self.dates)
@@ -78,6 +80,22 @@ class Panel:
                 for v, c in zip(series, self.closes[symbol], strict=True):
                     if (v is None) != (c is None) or (v is not None and v < 0):
                         raise PortfolioBacktestError(f"{symbol}: volume misaligned or negative")
+
+        if (self.highs is None) != (self.lows is None):
+            raise PortfolioBacktestError("highs and lows must be given together")
+        if self.highs is not None and self.lows is not None:
+            for symbol in self.closes:
+                for i, (h, lo, o, c) in enumerate(zip(self.highs[symbol], self.lows[symbol],
+                                                      self.opens[symbol], self.closes[symbol],
+                                                      strict=True)):
+                    if c is None:
+                        if h is not None or lo is not None:
+                            raise PortfolioBacktestError(f"{symbol}: high/low before listing")
+                        continue
+                    if h is None or lo is None or not lo <= min(o, c) <= max(o, c) <= h:
+                        raise PortfolioBacktestError(
+                            f"{symbol}: inconsistent OHLC at {self.dates[i]}"
+                        )
 
     @property
     def symbols(self) -> list[str]:
@@ -158,6 +176,33 @@ class MarketWindow:
 MarketWeightFn = Callable[[MarketWindow], Mapping[str, float]]
 
 
+@dataclass(frozen=True)
+class MakerFirstExecution:
+    """Pre-registered E1 rule (config/research/execution-maker-first-study-v1.json).
+
+    Each weight change is posted as a post-only limit at the fill bar's open.
+    It fills there (maker costs) iff the bar trades THROUGH the limit by
+    ``trade_through``: low <= open*(1-tt) for buys, high >= open*(1+tt) for
+    sells. Otherwise it is sent as a market order at the bar's close (taker
+    costs) and the changed weight earns from the close, not the open - so
+    missed fills pay for chasing price (adverse selection is not free).
+    """
+
+    maker: CostModel
+    taker: CostModel
+    trade_through: float = 0.0005
+
+
+@dataclass
+class ExecutionStats:
+    orders: int = 0
+    maker_fills: int = 0
+
+    @property
+    def fill_rate(self) -> float:
+        return self.maker_fills / self.orders if self.orders else 0.0
+
+
 def _simulate(
     panel: Panel,
     decide: Callable[[int], Mapping[str, float] | None],
@@ -165,9 +210,19 @@ def _simulate(
     rebalance_band: float,
     periods_per_year: float,
     start_date: str | None,
+    execution: MakerFirstExecution | None = None,
+    stats: ExecutionStats | None = None,
 ) -> PortfolioBacktest:
     """The one simulation loop. ``decide(t)`` sees data up to close t and
-    returns target weights, or None to hold (no trade; weights keep drifting)."""
+    returns target weights, or None to hold (no trade; weights keep drifting).
+
+    ``execution``: None = every trade fills at the fill bar's open at
+    ``costs`` (the default convention); a MakerFirstExecution applies E1 and
+    needs a panel with highs/lows. Per-asset value change uses the additive
+    approximation w_old*(close/open-1) + w_new*(next_open/close-1) for a
+    fallback fill (second-order compounding term ignored)."""
+    if execution is not None and (panel.highs is None or panel.lows is None):
+        raise PortfolioBacktestError("maker-first execution needs a panel with highs/lows")
     symbols = panel.symbols
     n = len(panel.dates)
     weights: dict[str, float] = dict.fromkeys(symbols, 0.0)
@@ -191,18 +246,38 @@ def _simulate(
                 )
             target = apply_rebalance_band(weights, target, rebalance_band)
         traded = 0.0
-        period_ret = 0.0
+        cost = 0.0
+        contrib: dict[str, float] = {}
         for s in symbols:
-            w_new = target.get(s, 0.0)
-            traded += abs(w_new - weights[s])
-            if w_new != 0.0:
-                o0, o1 = panel.opens[s][fill], panel.opens[s][fill + 1]
-                if o0 is None or o1 is None:
-                    raise PortfolioBacktestError(
-                        f"{s}: weight {w_new} on {panel.dates[fill]} but no fill price"
-                    )
-                period_ret += w_new * (o1 / o0 - 1.0)
-        cost = traded * costs.per_side
+            w_old, w_new = weights[s], target.get(s, 0.0)
+            delta = w_new - w_old
+            traded += abs(delta)
+            if w_new == 0.0 and w_old == 0.0:
+                contrib[s] = 0.0
+                continue
+            o0, o1 = panel.opens[s][fill], panel.opens[s][fill + 1]
+            if o0 is None or o1 is None:
+                raise PortfolioBacktestError(
+                    f"{s}: weight {w_new} on {panel.dates[fill]} but no fill price"
+                )
+            if delta == 0.0 or execution is None:
+                contrib[s] = w_new * (o1 / o0 - 1.0)
+                cost += abs(delta) * costs.per_side
+                continue
+            tt = execution.trade_through
+            filled = (panel.lows[s][fill] <= o0 * (1.0 - tt) if delta > 0  # type: ignore[index]
+                      else panel.highs[s][fill] >= o0 * (1.0 + tt))  # type: ignore[index]
+            if stats is not None:
+                stats.orders += 1
+                stats.maker_fills += int(filled)
+            if filled:
+                contrib[s] = w_new * (o1 / o0 - 1.0)
+                cost += abs(delta) * execution.maker.per_side
+            else:
+                c = panel.closes[s][fill]
+                contrib[s] = w_old * (c / o0 - 1.0) + w_new * (o1 / c - 1.0)  # type: ignore[operator]
+                cost += abs(delta) * execution.taker.per_side
+        period_ret = math.fsum(contrib.values())
         growth = 1.0 + period_ret
         net.append((1.0 - cost) * growth - 1.0)
         gross.append(period_ret)
@@ -212,15 +287,10 @@ def _simulate(
         if growth <= 0:
             raise PortfolioBacktestError(f"book wiped out on {panel.dates[fill]}")
         # drift: weights move with each asset's period return
-        drifted = {}
-        for s in symbols:
-            w_new = target.get(s, 0.0)
-            if w_new == 0.0:
-                drifted[s] = 0.0
-            else:
-                r = panel.opens[s][fill + 1] / panel.opens[s][fill] - 1.0  # type: ignore[operator]
-                drifted[s] = w_new * (1.0 + r) / growth
-        weights = drifted
+        weights = {
+            s: (0.0 if target.get(s, 0.0) == 0.0 else (target[s] + contrib[s]) / growth)
+            for s in symbols
+        }
     if len(net) < 2:
         raise PortfolioBacktestError("fewer than 2 periods after start_date")
     return PortfolioBacktest(
@@ -229,7 +299,8 @@ def _simulate(
         gross_returns=tuple(gross),
         turnover=tuple(turnover),
         gross_exposure=tuple(exposure),
-        cost_model=costs.name,
+        cost_model=costs.name if execution is None else (
+            f"maker-first({execution.maker.name}->{execution.taker.name})"),
         periods_per_year=periods_per_year,
     )
 
@@ -242,6 +313,8 @@ def run_weights_backtest(
     rebalance_band: float = 0.0,
     periods_per_year: float = 365.0,
     start_date: str | None = None,
+    execution: MakerFirstExecution | None = None,
+    stats: ExecutionStats | None = None,
 ) -> PortfolioBacktest:
     """Backtest a closes-only weight function, deciding at every bar.
 
@@ -255,7 +328,8 @@ def run_weights_backtest(
         lo = max(0, t + 1 - history_window)
         return weight_fn({s: panel.closes[s][lo : t + 1] for s in symbols})
 
-    return _simulate(panel, decide, costs, rebalance_band, periods_per_year, start_date)
+    return _simulate(panel, decide, costs, rebalance_band, periods_per_year, start_date,
+                     execution, stats)
 
 
 def run_market_backtest(
@@ -307,7 +381,12 @@ def run_market_backtest(
 
 
 def run_tsmom_backtest(
-    panel: Panel, config: TsmomConfig, costs: CostModel, start_date: str | None = None
+    panel: Panel,
+    config: TsmomConfig,
+    costs: CostModel,
+    start_date: str | None = None,
+    execution: MakerFirstExecution | None = None,
+    stats: ExecutionStats | None = None,
 ) -> PortfolioBacktest:
     """Backtest the TSMOM sleeve with its own rebalance band and calendar."""
     return run_weights_backtest(
@@ -318,4 +397,6 @@ def run_tsmom_backtest(
         rebalance_band=config.rebalance_band,
         periods_per_year=config.periods_per_year,
         start_date=start_date,
+        execution=execution,
+        stats=stats,
     )

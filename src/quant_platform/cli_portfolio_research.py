@@ -27,6 +27,13 @@ from quant_platform.portfolio.research import (
     run_study,
     write_daily_csv,
 )
+from quant_platform.portfolio.research_execution import (
+    build_ohlc_panel,
+    load_execution_study,
+    read_daily_ohlc_csv,
+    render_execution_report,
+    run_execution_study,
+)
 from quant_platform.portfolio.research_multisignal import (
     build_bar_panel,
     load_multisignal_study,
@@ -58,6 +65,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if kind == "multisignal-v1":
         return _run_multisignal(args)
+    if kind == "execution-v1":
+        return _run_execution(args)
     try:
         study = load_study(args.study)
         now = datetime.now(timezone.utc)
@@ -121,6 +130,31 @@ def _run_multisignal(args) -> int:
     out = args.out or Path("reports/research") / f"{study.study_id}.md"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(render_multisignal_report(result), encoding="utf-8")
+    for name, (ok, detail) in result.gates.items():
+        print(f"{'pass' if ok else 'FAIL':4}  {name}: {detail}")
+    print(f"{'PASS' if result.passed else 'FAIL'} - report: {out}")
+    return 0 if result.passed else 3
+
+
+def _run_execution(args) -> int:
+    try:
+        study = load_execution_study(args.study)
+        now = datetime.now(timezone.utc)
+        symbols = sorted({s for spec in study.sleeves.values() for s in spec["universe"]})
+        rows = {}
+        with BinanceClient(spot_base_url=args.spot_base_url) as client:
+            for symbol in symbols:
+                path = args.cache_dir / f"{symbol}-1d.csv"
+                if args.refresh or not path.exists():
+                    write_daily_csv(path, fetch_daily_history(client, symbol, "2017-08-17", now))
+                rows[symbol] = read_daily_ohlc_csv(path)
+        result = run_execution_study(study, build_ohlc_panel(rows))
+    except (StudyError, BinanceClientError, ValueError) as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2
+    out = args.out or Path("reports/research") / f"{study.study_id}.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(render_execution_report(result), encoding="utf-8")
     for name, (ok, detail) in result.gates.items():
         print(f"{'pass' if ok else 'FAIL':4}  {name}: {detail}")
     print(f"{'PASS' if result.passed else 'FAIL'} - report: {out}")

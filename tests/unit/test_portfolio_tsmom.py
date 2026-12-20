@@ -184,3 +184,98 @@ def test_panel_rejects_gaps_and_unsorted_dates():
         Panel(dates(4), {"A": (1.0, None, 1.0, 1.0)}, {"A": (1.0, None, 1.0, 1.0)})
     with pytest.raises(PortfolioBacktestError, match="ascending"):
         Panel(("2020-01-02", "2020-01-01", "2020-01-03"), {"A": (1.0,) * 3}, {"A": (1.0,) * 3})
+
+
+def _ohlc_panel(rows):
+    """rows: symbol -> list of (open, high, low, close)."""
+    n = len(next(iter(rows.values())))
+    return Panel(
+        dates(n),
+        {s: tuple(r[0] for r in v) for s, v in rows.items()},
+        {s: tuple(r[3] for r in v) for s, v in rows.items()},
+        highs={s: tuple(r[1] for r in v) for s, v in rows.items()},
+        lows={s: tuple(r[2] for r in v) for s, v in rows.items()},
+    )
+
+
+MAKER = CostModel("maker", 0.0025, 0.0005)
+TAKER = CostModel("taker", 0.0040, 0.0005)
+
+
+def test_maker_fill_when_price_trades_through_the_limit():
+    from quant_platform.portfolio.backtest import ExecutionStats, MakerFirstExecution
+
+    rows = {"A": [(100, 101, 99, 100), (100, 101, 99.9, 100), (100, 100, 100, 100),
+                  (100, 100, 100, 100)]}
+    stats = ExecutionStats()
+    bt = run_weights_backtest(_ohlc_panel(rows), lambda w: {"A": 0.5}, TAKER, 5,
+                              execution=MakerFirstExecution(MAKER, TAKER), stats=stats)
+    # day 1 low 99.9 <= 100*(1-0.0005)=99.95 -> maker fill at the open
+    assert stats.orders == 1 and stats.maker_fills == 1
+    assert bt.returns[0] == pytest.approx(-0.5 * MAKER.per_side)
+
+
+def test_missed_fill_chases_at_close_with_taker_costs():
+    from quant_platform.portfolio.backtest import ExecutionStats, MakerFirstExecution
+
+    # day 1 runs away from the bid: never trades below 99.95, closes at 110
+    rows = {"A": [(100, 101, 99, 100), (100, 111, 99.96, 110), (110, 110, 110, 110),
+                  (110, 110, 110, 110)]}
+    stats = ExecutionStats()
+    bt = run_weights_backtest(_ohlc_panel(rows), lambda w: {"A": 0.5}, TAKER, 5,
+                              execution=MakerFirstExecution(MAKER, TAKER), stats=stats)
+    assert stats.maker_fills == 0
+    # the buy misses the 100 -> 110 move entirely (earns close -> next open = 0)
+    assert bt.returns[0] == pytest.approx(-0.5 * TAKER.per_side)
+    taker_bt = run_weights_backtest(_ohlc_panel(rows), lambda w: {"A": 0.5}, TAKER, 5)
+    assert taker_bt.returns[0] == pytest.approx((1 - 0.5 * TAKER.per_side) * 1.05 - 1)
+
+
+def test_execution_requires_highs_and_lows():
+    from quant_platform.portfolio.backtest import MakerFirstExecution
+
+    panel = panel_from_closes({"A": [100.0] * 5})
+    with pytest.raises(PortfolioBacktestError, match="highs/lows"):
+        run_weights_backtest(panel, lambda w: {"A": 0.5}, TAKER, 3,
+                             execution=MakerFirstExecution(MAKER, TAKER))
+
+
+def test_panel_rejects_inconsistent_ohlc():
+    with pytest.raises(PortfolioBacktestError, match="OHLC"):
+        _ohlc_panel({"A": [(100, 99, 98, 100), (100, 101, 99, 100), (100, 101, 99, 100)]})
+
+
+def test_execution_study_runner_end_to_end():
+    import json
+    from pathlib import Path
+
+    from quant_platform.portfolio.research_execution import (
+        ExecutionStudy,
+        build_ohlc_panel,
+        render_execution_report,
+        run_execution_study,
+    )
+
+    repo = Path(__file__).resolve().parents[2]
+    spec = json.loads((repo / "config/research/execution-maker-first-study-v1.json").read_text())
+    for sleeve in spec["sleeves"].values():
+        sleeve["universe"] = ["BTCUSDT", "ETHUSDT"]
+        sleeve["lookbacks_days"] = [5, 10]
+        sleeve["vol_window_days"] = 20
+    spec["periods"]["results_start"] = "2024-06-01"  # the frozen recent window is 2025+
+    study = ExecutionStudy.model_validate(spec)
+    rng = random.Random(2)
+    rows = {}
+    for sym in ("BTCUSDT", "ETHUSDT"):
+        price, out = 100.0, []
+        cal = dates(1950)
+        for i in range(1950):
+            o = price
+            price *= math.exp(rng.gauss(0.001, 0.03))
+            hi, lo = max(o, price) * 1.01, min(o, price) * 0.99
+            out.append((cal[i], o, hi, lo, price))
+        rows[sym] = out
+    result = run_execution_study(study, build_ohlc_panel(rows))
+    assert len(result.arms) == 2 and len(result.gates) == 4
+    assert 0.0 < result.arms[0].fill_rate <= 1.0
+    assert "maker-first" in render_execution_report(result)
