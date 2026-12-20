@@ -1,0 +1,50 @@
+{
+  "study_id": "tsmom-portfolio-study-v1",
+  "family": "tsmom-portfolio-v1",
+  "registered_by": "Seppe Willemsens",
+  "registered_date": "2026-12-20",
+  "hypothesis": "H7: daily, multi-lookback, volatility-targeted time-series momentum on liquid spot majors (long or cash) beats both BTC buy-and-hold and an always-long book at the same volatility target, net of Kraken entry-tier taker costs. Literature basis: Hurst/Ooi/Pedersen 2017; Liu & Tsyvinski RFS 2021; research report 2026-12-20. Distinct from every burned family: daily (not 1h) horizon, portfolio construction with ex-ante vol targeting, multiple lookbacks averaged, no single crossover rule.",
+  "prediction": "The IS champion clears DSR >= 0.95 charged for every trial in the ledger, PBO <= 0.20, and beats the always-long control's IS Sharpe; its sealed-holdout Sharpe is positive. Falsified (family closed for this horizon) if the champion fails DSR or PBO, or fails to beat the always-long control in-sample, or loses money in the holdout.",
+  "data": {
+    "source": "Binance spot daily klines (public market data); research proxy for Kraken spot prices",
+    "interval": "1d",
+    "history_start": "2017-08-17"
+  },
+  "periods": {
+    "results_start": "2018-06-01",
+    "in_sample_end": "2024-12-31",
+    "holdout_start": "2025-01-01"
+  },
+  "grid": {
+    "universes": {
+      "core": ["BTCUSDT", "ETHUSDT"],
+      "majors": ["BTCUSDT", "ETHUSDT", "XRPUSDT", "LTCUSDT", "ADAUSDT", "LINKUSDT", "SOLUSDT"]
+    },
+    "lookback_sets": [[10, 20, 40], [20, 60, 120], [60, 120, 250]],
+    "rebalance_bands": [0.02, 0.10]
+  },
+  "fixed": {
+    "vol_window_days": 60,
+    "target_vol_annual": 0.20,
+    "max_weight_per_asset": 0.5,
+    "max_gross": 1.0,
+    "long_only": true,
+    "periods_per_year": 365
+  },
+  "costs": {
+    "decision": "kraken-spot-taker",
+    "sensitivity": ["kraken-spot-maker", "protocol-v1-floor"]
+  },
+  "gates": {
+    "min_deflated_sharpe": 0.95,
+    "max_pbo": 0.20,
+    "pbo_blocks": 16,
+    "must_beat_controls_in_sample": ["always-long-vol-target"],
+    "min_holdout_sharpe": 0.0
+  },
+  "caveats": [
+    "Universe is today's surviving majors (survivorship bias favours the majors universe).",
+    "The holdout window (2025+) has been observed by the project for OTHER families (the post-2024 long-only meta-finding); it is sealed only with respect to this family's configurations.",
+    "Binance prices proxy Kraken prices; venue basis is not modelled."
+  ]
+}

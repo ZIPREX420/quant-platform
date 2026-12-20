@@ -1,0 +1,47 @@
+{
+  "id": "tsmom-majors-tracker",
+  "version": "0.2.0",
+  "description": "FALSIFICATION TRACKER (ADR-0006 candidate tier, paper only) for H7. This is the in-sample champion of tsmom-portfolio-study-v1 (majors, lookbacks 60/120/250d, 10% band), which FAILED that study: DSR 0.99 and beat the always-long control in-sample, but PBO 0.43 and holdout Sharpe -0.77 (2025-01-01 to 2026-12-19, -10.3%/yr vs BTC -30.5%/yr). Executes maker-first (E1 rule, docs/research/execution-maker-first-study-v1.md: post-only limit at the open, taker at the close if not traded through). Tracked forward to separate a regime explanation (2025-26 bear market) from a structural one. Not a trading recommendation.",
+  "sleeve": "tsmom",
+  "universe": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "XRPUSDT",
+    "LTCUSDT",
+    "ADAUSDT",
+    "LINKUSDT",
+    "SOLUSDT"
+  ],
+  "config": {
+    "lookbacks_days": [
+      60,
+      120,
+      250
+    ],
+    "vol_window_days": 60,
+    "target_vol_annual": 0.2,
+    "max_weight_per_asset": 0.5,
+    "max_gross": 1.0,
+    "long_only": true,
+    "rebalance_band": 0.1,
+    "periods_per_year": 365
+  },
+  "risk": {
+    "drawdown_derisk_pct": 15,
+    "drawdown_halt_pct": 30,
+    "min_trade_notional": 10
+  },
+  "costs": "kraken-spot-taker",
+  "execution": {
+    "mode": "maker-first",
+    "maker_costs": "kraken-spot-maker",
+    "trade_through_bp": 5
+  },
+  "tracking": {
+    "prediction": "PREDICTED NOT TO EARN a positive net return over its first 12 months of paper record at Kraken taker costs, and not to beat the always-long vol-targeted control over the same window: the registered study's PBO (0.43) says its in-sample selection was mostly luck. If it instead finishes the 12 months net-positive AND ahead of both BTC buy-and-hold and the always-long control, the H7 failure was regime-driven and the family reopens for a NEW pre-registered study on post-registration data only.",
+    "registered_by": "Seppe Willemsens",
+    "registered_date": "2026-12-20",
+    "hypothesis": "H7",
+    "journal_ref": "docs/research/tsmom-portfolio-study-v1.md"
+  }
+}

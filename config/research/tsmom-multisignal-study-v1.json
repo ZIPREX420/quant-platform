@@ -1,0 +1,75 @@
+{
+  "kind": "multisignal-v1",
+  "study_id": "tsmom-multisignal-study-v1",
+  "family": "tsmom-multisignal-v1",
+  "deflation_families": ["tsmom-portfolio-v1", "tsmom-multisignal-v1"],
+  "registered_by": "Seppe Willemsens",
+  "registered_date": "2026-12-20",
+  "approved": "Plan claude/2026-12-20-study-2-plan-draft.md approved by Seppe Willemsens 2026-12-20 08:23 CET; frozen in this file before any 4h or funding data was downloaded.",
+  "hypothesis": "H8: adding breakout, volume-confirmation and funding-crowding signals to the H7 trend sleeve, and optionally rebalancing every 4h, improves net risk-adjusted returns at Kraken taker costs; each added signal must earn its place.",
+  "prediction": "Most likely FAIL: the 4h variants lose to costs, or the added signals do not survive deflation. A PASS is plausible only for daily-rebalanced variants. Falsified in the PASS direction only if every gate below passes.",
+  "data": {
+    "prices": "Binance spot 4h klines (open, close, volume), public market data, from 2017-08-17; research proxy for Kraken spot",
+    "funding": "Binance USD-M perpetual funding events from data.binance.vision monthly archives, from 2020-01 (archive start); crowding signal inactive until 365 days of events exist"
+  },
+  "periods": {
+    "results_start": "2018-06-01",
+    "results_end": "last complete UTC day in the data"
+  },
+  "signals": {
+    "trend": {"lookbacks_bars": [42, 84, 168, 336], "definition": "mean sign of close_t / close_{t-L} - 1"},
+    "breakout": {"channel_bars": 120, "definition": "2 * (close_t - min) / (max - min) - 1 over the last 120 closes including close_t; 0 when max == min"},
+    "volume": {"fast_bars": 42, "slow_bars": 360, "definition": "confirmed iff mean volume of the last 42 bars > mean of the last 360 bars; unconfirmed sets the score to 0"},
+    "crowding": {"mean_hours": 72, "history_days": 365, "quantile": 0.9, "factor": 0.5, "definition": "x = mean of funding events in the trailing 72h known at the decision bar's close; reference set = the same 72h mean evaluated at each funding event of the trailing 365 days; if x >= the 0.9 empirical quantile of the reference set, multiply the score by 0.5; inactive (factor 1) with fewer than 365 days of events"},
+    "composite": "score = mean of the trend and (if included) breakout scores; clip at 0 (long/cash); then the volume gate (if included); then the crowding factor (if included)"
+  },
+  "grid": {
+    "signal_sets": [["trend"], ["trend", "breakout"], ["trend", "breakout", "volume"], ["trend", "breakout", "volume", "crowding"]],
+    "rebalance": ["4h", "1d"],
+    "rebalance_definition": "4h = decide at every bar close; 1d = decide only at the close of the 20:00 UTC bar (00:00 UTC), weights drift untraded otherwise",
+    "universes": {
+      "core": ["BTCUSDT", "ETHUSDT"],
+      "majors": ["BTCUSDT", "ETHUSDT", "XRPUSDT", "LTCUSDT", "ADAUSDT", "LINKUSDT", "SOLUSDT"]
+    }
+  },
+  "fixed": {
+    "vol_window_bars": 360,
+    "target_vol_annual": 0.20,
+    "max_weight_per_asset": 0.5,
+    "max_gross": 1.0,
+    "long_only": true,
+    "rebalance_band": 0.10,
+    "periods_per_year": 2190
+  },
+  "execution": "signals on closed 4h bars; fills at the next bar's open; fee + slippage on traded notional; cash earns 0",
+  "costs": {
+    "decision": "kraken-spot-taker",
+    "sensitivity": ["kraken-spot-maker"]
+  },
+  "evaluation": {
+    "resolution": "every return series is compounded to UTC days (by fill-bar date) before any statistic, so H7 and H8 Sharpes share one per-period scale in the ledger",
+    "parsimony": "per (universe, rebalance) cell, walk the signal sets in grid order and move to the next set only if its DSR is strictly higher; the cell pick is the last set reached; the champion is the cell pick with the highest DSR"
+  },
+  "gates": {
+    "min_deflated_sharpe": 0.95,
+    "max_pbo": 0.20,
+    "pbo_blocks": 16,
+    "cpcv": {
+      "n_groups": 10,
+      "test_groups": 2,
+      "embargo_days": 2,
+      "selection": "highest train-set Sharpe among the 16 H8 configurations",
+      "controls": ["always-long-vol-target", "h7-champion"],
+      "control_definitions": {
+        "always-long-vol-target": "majors, daily panel, H7 risk settings (60d vol window, 20% target, 0.5 cap, 10% band), Kraken taker",
+        "h7-champion": "tsmom-portfolio-study-v1 champion (majors, 60/120/250d, 10% band), daily panel, Kraken taker"
+      },
+      "pass_rule": "median over splits of (selected test-set Sharpe - control test-set Sharpe) > 0, for every control"
+    }
+  },
+  "caveats": [
+    "No unseen history remains: tsmom-portfolio-study-v1 already used 2025-01-01 onward as its holdout. This study is judged by cross-validation on known data plus the forward paper record; a PASS means worth a capped live test, not proven.",
+    "Universe is today's surviving majors (survivorship bias favours the majors universe).",
+    "Binance prices and funding proxy Kraken; venue basis is not modelled."
+  ]
+}

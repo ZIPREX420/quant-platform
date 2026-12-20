@@ -18,6 +18,10 @@ quant-cycle = "quant_platform.cli_cycle:main"
 quant-dashboard = "quant_platform.cli_dashboard:main"
 quant-forward = "quant_platform.cli_forward:main"
 quant-reconcile-state = "quant_platform.cli_reconcile:main"
+quant-portfolio-research = "quant_platform.cli_portfolio_research:main"
+quant-portfolio-cycle = "quant_platform.cli_portfolio_cycle:main"
+quant-portfolio-replay = "quant_platform.cli_portfolio_replay:main"
+quant-carry-cycle = "quant_platform.cli_carry_cycle:main"
 
 [project.optional-dependencies]
 desk = [
