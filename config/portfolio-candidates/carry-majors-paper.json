@@ -1,0 +1,22 @@
+{
+  "id": "carry-majors-paper",
+  "version": "0.1.0",
+  "description": "ADR-0006 candidate tier, PAPER ONLY. Forward test of the H9 champion that passed docs/research/carry-basis-study-v1.md (majors, entry at 20% annualized trailing-72h funding, exit below 0): long Kraken spot + short Kraken Futures perpetual per active coin, one equal slot per coin, 1/3 of each slot held as margin. Runs on Kraken's own funding, which differs from the Binance data the study used. Not a trading recommendation; perpetuals require a MiFID II venue and an appropriateness assessment.",
+  "sleeve": "carry",
+  "universe": ["BTCUSDT", "ETHUSDT", "XRPUSDT", "LTCUSDT", "ADAUSDT", "LINKUSDT", "SOLUSDT"],
+  "entry_annual": 0.20,
+  "window_hours": 72,
+  "spot_costs": "kraken-spot-taker",
+  "perp_costs": "kraken-futures-taker",
+  "risk": {
+    "drawdown_halt_pct": 3,
+    "max_basis_pct": 2
+  },
+  "tracking": {
+    "prediction": "PREDICTED to stay mostly in cash and finish its first 12 paper months between -1% and +3% net: the study earned +0.1% over 2025-01..2026-11 because funding rarely reached the 20% entry. Falsified (sleeve retired) if it loses more than 2% in those 12 months or its realized basis losses exceed its funding income.",
+    "registered_by": "Seppe Willemsens",
+    "registered_date": "2026-12-20",
+    "hypothesis": "H9",
+    "journal_ref": "docs/research/carry-basis-study-v1.md"
+  }
+}

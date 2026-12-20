@@ -65,3 +65,38 @@ def fetch_kraken_funding(symbol: str, client: httpx.Client | None = None) -> lis
     except ValueError as exc:
         raise KrakenFuturesError(f"{symbol}: non-JSON response") from exc
     return parse_funding_payload(payload)
+
+
+def parse_tickers_payload(payload: dict) -> dict[str, float]:
+    """{perpetual symbol: mark price} for every ticker with a positive mark."""
+    tickers = payload.get("tickers")
+    if payload.get("result") != "success" or not isinstance(tickers, list):
+        raise KrakenFuturesError(f"unexpected tickers payload keys {sorted(payload)}")
+    out = {}
+    for t in tickers:
+        try:
+            mark = float(t["markPrice"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if mark > 0 and isinstance(t.get("symbol"), str):
+            out[t["symbol"]] = mark
+    return out
+
+
+def fetch_mark_prices(client: httpx.Client | None = None) -> dict[str, float]:
+    """Current mark prices of all Kraken Futures contracts (public)."""
+    owns = client is None
+    client = client or httpx.Client(base_url=FUTURES_BASE_URL, timeout=30.0)
+    try:
+        resp = client.get("/derivatives/api/v3/tickers")
+    except httpx.HTTPError as exc:
+        raise KrakenFuturesError(f"tickers: transport failure: {exc}") from exc
+    finally:
+        if owns:
+            client.close()
+    if resp.status_code != 200:
+        raise KrakenFuturesError(f"tickers: HTTP {resp.status_code}")
+    try:
+        return parse_tickers_payload(resp.json())
+    except ValueError as exc:
+        raise KrakenFuturesError("tickers: non-JSON response") from exc

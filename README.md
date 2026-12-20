@@ -41,6 +41,13 @@ Every strategy is untrusted until validated (workspace docs/validation/).
    `quant-portfolio-cycle --candidate <file>` once a day after 00:00 UTC (paper only).
 4. `quant-portfolio-replay --candidate <file> --start YYYY-MM-DD` replays the real paper
    cycle over history day by day and reports how closely it tracks the backtest.
+5. Execution: portfolio candidates may declare `"execution": {"mode": "maker-first", ...}`
+   (E1 rule): limits post at the live price and settle on the next cycle.
+6. `quant-carry-cycle --candidate <carry candidate>` runs the cash-and-carry sleeve on
+   Kraken's public spot, futures and funding data (paper only).
+
+Daily paper run (Windows): a `run-paper-bots.bat` in the repo root (git-ignored)
+calling `quant-portfolio-cycle` and `quant-carry-cycle`, scheduled at 02:05 local.
 
 Market data note: api.binance.com refuses some regions; `--spot-base-url
 https://data-api.binance.vision` serves the same public market data.
