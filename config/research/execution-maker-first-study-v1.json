@@ -1,0 +1,26 @@
+{
+  "kind": "execution-v1",
+  "study_id": "execution-maker-first-study-v1",
+  "registered_by": "Seppe Willemsens",
+  "registered_date": "2026-12-20",
+  "approved": "Seppe Willemsens 2026-12-20 10:27 CET: 'Combine option 1,2,3 and make the best of it'. Frozen here before the execution model was implemented or evaluated.",
+  "hypothesis": "E1: for the daily trend sleeves, posting each rebalance as a post-only limit at the fill bar's open and falling back to a taker order at that bar's close when the limit is not traded through, beats always-taker execution net of Kraken costs.",
+  "prediction": "Improves net Sharpe for both champions; fill rate between 40% and 70%; missed fills cost part of the fee saving because trend entries chase price.",
+  "sleeves": {
+    "h7-champion": {"universe": ["BTCUSDT", "ETHUSDT", "XRPUSDT", "LTCUSDT", "ADAUSDT", "LINKUSDT", "SOLUSDT"], "lookbacks_days": [60, 120, 250], "vol_window_days": 60, "target_vol_annual": 0.20, "max_weight_per_asset": 0.5, "max_gross": 1.0, "rebalance_band": 0.10},
+    "h8-champion-proxy": {"note": "H8's champion (majors, daily, trend-only on 4h data) has no daily-bar equivalent; E1 is evaluated on the daily H7 champion only, plus the same sleeve on the core universe as a robustness arm.", "universe": ["BTCUSDT", "ETHUSDT"], "lookbacks_days": [60, 120, 250], "vol_window_days": 60, "target_vol_annual": 0.20, "max_weight_per_asset": 0.5, "max_gross": 1.0, "rebalance_band": 0.10}
+  },
+  "execution_rule": {
+    "limit_price": "the fill bar's open",
+    "trade_through_bp": 5,
+    "fill_condition": "buy fills at the limit iff the bar's low <= limit * (1 - 0.0005); sell fills iff the bar's high >= limit * (1 + 0.0005)",
+    "maker_costs": "kraken-spot-maker (0.25% fee + 0.05% slippage)",
+    "fallback": "unfilled: market order at the bar's close with kraken-spot-taker costs (0.40% + 0.05%); the traded weight earns from the close, not the open",
+    "baseline": "always taker at the fill bar's open with kraken-spot-taker costs (the H7 study convention)"
+  },
+  "periods": {"results_start": "2018-06-01", "results_end": "last complete UTC day in the data"},
+  "gates": {
+    "rule": "adopt maker-first for paper sleeves iff net Sharpe improves on BOTH arms over the full results period AND over 2025-01-01 onward",
+    "no_search": "single pre-registered rule; no parameter is varied, so no deflation is charged"
+  }
+}

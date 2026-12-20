@@ -1,0 +1,43 @@
+{
+  "kind": "carry-v1",
+  "study_id": "carry-basis-study-v1",
+  "family": "carry-basis-v1",
+  "deflation_families": ["tsmom-portfolio-v1", "tsmom-multisignal-v1", "carry-basis-v1"],
+  "registered_by": "Seppe Willemsens",
+  "registered_date": "2026-12-20",
+  "approved": "Seppe Willemsens 2026-12-20 10:27 CET: 'Combine option 1,2,3 and make the best of it'. Frozen here before any perpetual price data was downloaded or any carry return computed.",
+  "hypothesis": "H9: a delta-neutral cash-and-carry book (long spot, short USD-M perpetual of the same coin) that is switched on only when trailing funding is high earns positive net returns at Kraken costs, including in 2025-2026.",
+  "prediction": "Likely FAIL: the literature (Borri, Liu, Tsyvinski & Wu 2025) reports perpetual carry Sharpe turning negative in 2025, so the regime gate is expected to fail even if 2021-2024 looks strong.",
+  "data": {
+    "spot": "Binance spot daily klines (cached by earlier studies)",
+    "perp": "Binance USD-M perpetual daily klines from data.binance.vision monthly archives",
+    "funding": "Binance USD-M funding events from data.binance.vision monthly archives (through the last finished month)",
+    "venue_check": "Kraken Futures historical funding (public API, about the last 12 months, hourly) is compared with Binance funding over the overlap and REPORTED, not gated"
+  },
+  "periods": {"results_start": "2021-01-01", "results_end": "last day covered by archived funding", "regime_start": "2025-01-01"},
+  "rule": {
+    "signal": "x = mean of the symbol's funding events in the trailing 72h known at 00:00 UTC, annualized as x * (events per year at that symbol's current interval)",
+    "entry": "open the pair when x >= entry_annual",
+    "exit": "close the pair when x < 0",
+    "sizing": "capital is split into equal slots, one per universe symbol; an active slot holds spot notional = perp short notional = slot / 1.5 (the remaining third is perp margin collateral, earning 0); inactive slots hold cash at 0",
+    "returns": "per active slot and day: (notional / slot) * (spot open-to-open return - perp open-to-open return + sum of funding rates of events stamped in (day open, next day open]); notional is reset to slot / 1.5 each day at no cost (delta-neutral legs drift together; stated simplification)",
+    "costs": "entry and exit each pay kraken-spot-taker on the spot leg (0.40% + 0.05%) and Kraken futures taker on the perp leg (0.05% fee + 0.05% slippage), on the pair notional",
+    "execution": "decision at 00:00 UTC from known funding; both legs fill at that day's open"
+  },
+  "grid": {
+    "entry_annual": [0.10, 0.20],
+    "universes": {"core": ["BTCUSDT", "ETHUSDT"], "majors": ["BTCUSDT", "ETHUSDT", "XRPUSDT", "LTCUSDT", "ADAUSDT", "LINKUSDT", "SOLUSDT"]}
+  },
+  "gates": {
+    "min_deflated_sharpe": 0.95,
+    "max_pbo": 0.20,
+    "pbo_blocks": 16,
+    "min_regime_return": 0.0,
+    "regime_rule": "champion's compounded net return from regime_start to results_end must be > 0"
+  },
+  "caveats": [
+    "Binance perps and funding proxy Kraken Futures; Kraken funding differs (see venue check) and Kraken lists fewer perps.",
+    "Liquidation of the short leg, margin calls and exchange failure are not simulated; 1/3 margin at 1x notional is far from liquidation in normal markets but not in a crash.",
+    "Perpetuals for EU retail require a MiFID II venue (Kraken via CySEC) and an appropriateness assessment."
+  ]
+}
