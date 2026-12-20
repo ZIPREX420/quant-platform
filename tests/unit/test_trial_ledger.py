@@ -75,3 +75,12 @@ def test_rejects_non_finite_sharpe_and_bad_family(tmp_path):
         ledger.record("bad family!", {}, "fp", 0.0, 100, 365)
     with pytest.raises(LedgerError):
         ledger.deflation_inputs("missing")
+
+
+def test_deflation_pools_several_families(tmp_path):
+    ledger = TrialLedger(tmp_path / "ledger.jsonl")
+    ledger.record("a", {"x": 1}, "fp", 0.01, 100, 365)
+    ledger.record("a", {"x": 2}, "fp", 0.02, 100, 365)
+    ledger.record("b", {"x": 1}, "fp", 0.03, 100, 365)  # same config, other family
+    assert ledger.deflation_inputs(["a", "b"])[0] == 3
+    assert ledger.deflation_inputs("a")[0] == 2

@@ -35,8 +35,12 @@ Every strategy is untrusted until validated (workspace docs/validation/).
 2. `quant-portfolio-research --study <file>` logs every trial to the trial ledger, deflates the
    champion's Sharpe by the full trial count, checks PBO, compares against control arms, and
    evaluates the sealed holdout once. Exit 0 = PASS, 3 = FAIL (a valid outcome), 2 = refused.
+   Studies with `"kind": "multisignal-v1"` run on 4h bars plus the funding archive
+   (data.binance.vision) and are judged with pooled DSR, PBO and combinatorial purged CV.
 3. Register the result as a portfolio candidate with a falsifiable prediction, then run
    `quant-portfolio-cycle --candidate <file>` once a day after 00:00 UTC (paper only).
+4. `quant-portfolio-replay --candidate <file> --start YYYY-MM-DD` replays the real paper
+   cycle over history day by day and reports how closely it tracks the backtest.
 
 Market data note: api.binance.com refuses some regions; `--spot-base-url
 https://data-api.binance.vision` serves the same public market data.

@@ -99,3 +99,41 @@ def test_pbo_input_validation():
         probability_of_backtest_overfitting([[0.0] * 100, [0.0] * 99], n_blocks=4)
     with pytest.raises(OverfittingStatError):
         probability_of_backtest_overfitting([[0.0] * 100, [0.0] * 100], n_blocks=5)
+
+
+def test_cpcv_selection_finds_a_real_edge_and_respects_embargo():
+    from quant_platform.validation.overfitting import cpcv_selection
+
+    rng = random.Random(5)
+    noise = [[rng.gauss(0, 0.01) for _ in range(500)] for _ in range(5)]
+    good = [rng.gauss(0.003, 0.01) for _ in range(500)]
+    control = [rng.gauss(0.0, 0.01) for _ in range(500)]
+    result = cpcv_selection([*noise, good], {"ctrl": control}, n_groups=10, test_groups=2,
+                            embargo=5)
+    assert result.n_splits == math.comb(10, 2)
+    assert all(k == 5 for k in result.selected)
+    assert result.median_edge("ctrl") > 0
+    assert result.win_rate("ctrl") > 0.9
+
+
+def test_cpcv_selection_shows_no_edge_on_noise():
+    from quant_platform.validation.overfitting import cpcv_selection
+
+    edges = []
+    for seed in range(10):
+        rng = random.Random(100 + seed)
+        configs = [[rng.gauss(0, 0.01) for _ in range(400)] for _ in range(8)]
+        control = [rng.gauss(0, 0.01) for _ in range(400)]
+        edges.append(cpcv_selection(configs, {"c": control}, 8, 2, 2).median_edge("c"))
+    assert abs(sum(edges) / len(edges)) < 0.05
+
+
+def test_cpcv_input_validation():
+    from quant_platform.validation.overfitting import cpcv_selection
+
+    with pytest.raises(OverfittingStatError):
+        cpcv_selection([[0.0] * 100], {"c": [0.0] * 99}, 5, 1, 1)
+    with pytest.raises(OverfittingStatError):
+        cpcv_selection([[0.0] * 100], {}, 5, 5, 1)
+    with pytest.raises(OverfittingStatError):
+        cpcv_selection([[0.0] * 30], {}, 10, 2, 5)

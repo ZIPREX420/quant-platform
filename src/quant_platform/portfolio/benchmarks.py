@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
-from quant_platform.portfolio.tsmom import TsmomConfig, _trailing, risk_weights
+from quant_platform.portfolio.tsmom import TsmomConfig, risk_weights, trailing_window
 
 
 def buy_and_hold(symbol: str):
@@ -31,10 +31,10 @@ def always_long_vol_target(config: TsmomConfig):
     def weight_fn(window: Mapping[str, Sequence[float | None]]) -> dict[str, float]:
         windows = {}
         for s, series in window.items():
-            w = _trailing(series, need)
+            w = trailing_window(series, need)
             if w is not None:
                 windows[s] = w
-        weights, _, _, _ = risk_weights(dict.fromkeys(windows, 1.0), windows, config)
+        weights, _, _, _ = risk_weights(dict.fromkeys(windows, 1.0), windows, config.risk_budget)
         return {s: weights.get(s, 0.0) for s in window}
 
     return weight_fn

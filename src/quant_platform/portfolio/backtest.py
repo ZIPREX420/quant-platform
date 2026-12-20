@@ -21,8 +21,9 @@ from quant_platform.portfolio.costs import COST_PRESETS, CostModel
 from quant_platform.portfolio.tsmom import TsmomConfig, apply_rebalance_band, target_weights
 
 __all__ = [
-    "COST_PRESETS", "CostModel", "Panel", "PortfolioBacktest", "PortfolioBacktestError",
-    "run_tsmom_backtest", "run_weights_backtest", "summarize",
+    "COST_PRESETS", "CostModel", "MarketWindow", "Panel", "PortfolioBacktest",
+    "PortfolioBacktestError", "run_market_backtest", "run_tsmom_backtest",
+    "run_weights_backtest", "summarize",
 ]
 
 WeightFn = Callable[[Mapping[str, Sequence[float | None]]], Mapping[str, float]]
@@ -44,6 +45,7 @@ class Panel:
     dates: tuple[str, ...]
     opens: Mapping[str, tuple[float | None, ...]]
     closes: Mapping[str, tuple[float | None, ...]]
+    volumes: Mapping[str, tuple[float | None, ...]] | None = None
 
     def __post_init__(self) -> None:
         n = len(self.dates)
@@ -66,6 +68,16 @@ class Panel:
                         raise PortfolioBacktestError(f"{symbol}: non-positive {label}")
                     else:
                         listed = True
+
+        if self.volumes is not None:
+            if set(self.volumes) != set(self.closes):
+                raise PortfolioBacktestError("volumes must cover the same symbols")
+            for symbol, series in self.volumes.items():
+                if len(series) != n:
+                    raise PortfolioBacktestError(f"{symbol} volume series length != dates")
+                for v, c in zip(series, self.closes[symbol], strict=True):
+                    if (v is None) != (c is None) or (v is not None and v < 0):
+                        raise PortfolioBacktestError(f"{symbol}: volume misaligned or negative")
 
     @property
     def symbols(self) -> list[str]:
@@ -126,21 +138,36 @@ def summarize(
     return out
 
 
-def run_weights_backtest(
-    panel: Panel,
-    weight_fn: WeightFn,
-    costs: CostModel,
-    history_window: int,
-    rebalance_band: float = 0.0,
-    periods_per_year: float = 365.0,
-    start_date: str | None = None,
-) -> PortfolioBacktest:
-    """Backtest any closed-bar weight function over the panel.
+@dataclass(frozen=True)
+class MarketWindow:
+    """Everything a weight function may read at one decision: closed bars only.
 
-    ``history_window``: trailing closes handed to ``weight_fn`` each day (the
-    function must not need more). ``start_date``: first period start to
-    record; earlier bars still serve as history (warmup), never as results.
+    ``closes``/``volumes``: trailing bars ending at the decision bar (None =
+    not yet listed). ``funding``: per symbol, the (timestamp, rate) events
+    already known at the decision bar's close - an event stamped T is known
+    once the bar opening at T has closed (the M10 merge_funding convention).
+    ``decision_bar``: timestamp of the bar whose close triggers the decision.
     """
+
+    decision_bar: str
+    closes: Mapping[str, Sequence[float | None]]
+    volumes: Mapping[str, Sequence[float | None]]
+    funding: Mapping[str, Sequence[tuple[str, float]]]
+
+
+MarketWeightFn = Callable[[MarketWindow], Mapping[str, float]]
+
+
+def _simulate(
+    panel: Panel,
+    decide: Callable[[int], Mapping[str, float] | None],
+    costs: CostModel,
+    rebalance_band: float,
+    periods_per_year: float,
+    start_date: str | None,
+) -> PortfolioBacktest:
+    """The one simulation loop. ``decide(t)`` sees data up to close t and
+    returns target weights, or None to hold (no trade; weights keep drifting)."""
     symbols = panel.symbols
     n = len(panel.dates)
     weights: dict[str, float] = dict.fromkeys(symbols, 0.0)
@@ -153,12 +180,16 @@ def run_weights_backtest(
         fill = t + 1
         if start_date is not None and panel.dates[fill] < start_date:
             continue
-        lo = max(0, t + 1 - history_window)
-        window = {s: panel.closes[s][lo : t + 1] for s in symbols}
-        target = dict(weight_fn(window))
-        if set(target) - set(symbols):
-            raise PortfolioBacktestError(f"weights for unknown symbols {set(target) - set(symbols)}")
-        target = apply_rebalance_band(weights, target, rebalance_band)
+        decided = decide(t)
+        if decided is None:
+            target = dict(weights)
+        else:
+            target = dict(decided)
+            if set(target) - set(symbols):
+                raise PortfolioBacktestError(
+                    f"weights for unknown symbols {set(target) - set(symbols)}"
+                )
+            target = apply_rebalance_band(weights, target, rebalance_band)
         traded = 0.0
         period_ret = 0.0
         for s in symbols:
@@ -201,6 +232,78 @@ def run_weights_backtest(
         cost_model=costs.name,
         periods_per_year=periods_per_year,
     )
+
+
+def run_weights_backtest(
+    panel: Panel,
+    weight_fn: WeightFn,
+    costs: CostModel,
+    history_window: int,
+    rebalance_band: float = 0.0,
+    periods_per_year: float = 365.0,
+    start_date: str | None = None,
+) -> PortfolioBacktest:
+    """Backtest a closes-only weight function, deciding at every bar.
+
+    ``history_window``: trailing closes handed to ``weight_fn`` each bar (the
+    function must not need more). ``start_date``: first period start to
+    record; earlier bars still serve as history (warmup), never as results.
+    """
+    symbols = panel.symbols
+
+    def decide(t: int) -> Mapping[str, float]:
+        lo = max(0, t + 1 - history_window)
+        return weight_fn({s: panel.closes[s][lo : t + 1] for s in symbols})
+
+    return _simulate(panel, decide, costs, rebalance_band, periods_per_year, start_date)
+
+
+def run_market_backtest(
+    panel: Panel,
+    weight_fn: MarketWeightFn,
+    costs: CostModel,
+    history_window: int,
+    funding: Mapping[str, Sequence[tuple[str, float]]] | None = None,
+    funding_window: int = 0,
+    decide_at: Callable[[str], bool] | None = None,
+    rebalance_band: float = 0.0,
+    periods_per_year: float = 365.0,
+    start_date: str | None = None,
+) -> PortfolioBacktest:
+    """Backtest a MarketWindow weight function (closes, volumes, funding).
+
+    ``decide_at(bar_timestamp)``: decide only at bars where it is True (None =
+    every bar); between decisions the book drifts untraded. ``funding_window``:
+    most recent known events passed per symbol (0 = none).
+    """
+    import bisect
+
+    if panel.volumes is None:
+        raise PortfolioBacktestError("run_market_backtest needs a panel with volumes")
+    symbols = panel.symbols
+    events = {s: list((funding or {}).get(s, ())) for s in symbols}
+    for s, ev in events.items():
+        if [e[0] for e in ev] != sorted(e[0] for e in ev):
+            raise PortfolioBacktestError(f"{s}: funding events not time-ascending")
+    stamps = {s: [e[0] for e in ev] for s, ev in events.items()}
+
+    def decide(t: int) -> Mapping[str, float] | None:
+        bar = panel.dates[t]
+        if decide_at is not None and not decide_at(bar):
+            return None
+        lo = max(0, t + 1 - history_window)
+        known = {}
+        for s in symbols:
+            k = bisect.bisect_right(stamps[s], bar)  # events stamped <= bar open
+            known[s] = tuple(events[s][max(0, k - funding_window):k]) if funding_window else ()
+        return weight_fn(MarketWindow(
+            decision_bar=bar,
+            closes={s: panel.closes[s][lo : t + 1] for s in symbols},
+            volumes={s: panel.volumes[s][lo : t + 1] for s in symbols},  # type: ignore[index]
+            funding=known,
+        ))
+
+    return _simulate(panel, decide, costs, rebalance_band, periods_per_year, start_date)
 
 
 def run_tsmom_backtest(

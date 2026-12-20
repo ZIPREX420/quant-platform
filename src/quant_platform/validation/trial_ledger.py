@@ -21,7 +21,7 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -133,19 +133,22 @@ class TrialLedger:
                 out.append(record)
         return out
 
-    def distinct_trials(self, family: str) -> list[TrialRecord]:
-        """One record per (config_hash, data_fingerprint), first occurrence wins."""
-        seen: dict[tuple[str, str], TrialRecord] = {}
-        for record in self.records(family):
-            seen.setdefault(record.trial_key, record)
+    def distinct_trials(self, family: str | Sequence[str]) -> list[TrialRecord]:
+        """One record per (family, config_hash, data_fingerprint), first occurrence wins."""
+        families = {family} if isinstance(family, str) else set(family)
+        seen: dict[tuple[str, str, str], TrialRecord] = {}
+        for record in self.records():
+            if record.family in families:
+                seen.setdefault((record.family, *record.trial_key), record)
         return list(seen.values())
 
-    def deflation_inputs(self, family: str) -> tuple[int, float]:
+    def deflation_inputs(self, family: str | Sequence[str]) -> tuple[int, float]:
         """(n_trials, cross-trial variance of per-period Sharpe) for DSR.
 
         Variance is the sample variance (n-1); with a single trial it is 0.0,
         which makes the expected-max benchmark 0 (DSR == PSR) - correct for a
-        genuinely single pre-registered test.
+        genuinely single pre-registered test. Several families may be pooled
+        when a study must be charged for an earlier study's search too.
         """
         trials = self.distinct_trials(family)
         if not trials:

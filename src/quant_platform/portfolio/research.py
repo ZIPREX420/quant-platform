@@ -133,20 +133,29 @@ def load_study(path: Path | str) -> StudyDefinition:
 
 # --------------------------------------------------------------------------- data
 
-def fetch_daily_history(client, symbol: str, start: str, now: datetime) -> list:
-    """All closed daily klines for ``symbol`` from ``start`` (YYYY-MM-DD)."""
+INTERVAL_MS = {"1d": DAY_MS, "4h": DAY_MS // 6}
+
+
+def fetch_history(client, symbol: str, interval: str, start: str, now: datetime) -> list:
+    """All closed klines for ``symbol`` at ``interval`` from ``start`` (YYYY-MM-DD)."""
+    step = INTERVAL_MS[interval]
     cursor = int(datetime.fromisoformat(start).replace(tzinfo=timezone.utc).timestamp() * 1000)
     bars: list = []
     while True:
-        page = client.klines(symbol, "1d", limit=1000, start_time_ms=cursor, now=now)
+        page = client.klines(symbol, interval, limit=1000, start_time_ms=cursor, now=now)
         if not page:
             break
         bars.extend(page)
-        nxt = int(page[-1].open_time.timestamp() * 1000) + DAY_MS
+        nxt = int(page[-1].open_time.timestamp() * 1000) + step
         if len(page) < 1000 or nxt <= cursor:
             break
         cursor = nxt
     return bars
+
+
+def fetch_daily_history(client, symbol: str, start: str, now: datetime) -> list:
+    """All closed daily klines for ``symbol`` from ``start`` (YYYY-MM-DD)."""
+    return fetch_history(client, symbol, "1d", start, now)
 
 
 def write_daily_csv(path: Path, bars: Sequence) -> None:
@@ -240,7 +249,7 @@ class StudyResult:
         return all(ok for ok, _ in self.gates.values())
 
 
-def _slice(bt: PortfolioBacktest, start: str, end: str | None) -> PortfolioBacktest:
+def slice_backtest(bt: PortfolioBacktest, start: str, end: str | None) -> PortfolioBacktest:
     idx = [i for i, d in enumerate(bt.dates) if d >= start and (end is None or d <= end)]
     if len(idx) < 2:
         raise StudyError(f"fewer than 2 periods in [{start}, {end}]")
@@ -271,7 +280,7 @@ def run_study(study: StudyDefinition, panel: Panel, ledger: TrialLedger) -> Stud
     for universe, cfg in study.trial_configs():
         symbols = study.grid.universes[universe]
         full = run_tsmom_backtest(sub_panel(panel, symbols), cfg, decision, p.results_start)
-        is_bt = _slice(full, p.results_start, p.in_sample_end)
+        is_bt = slice_backtest(full, p.results_start, p.in_sample_end)
         trial = TrialResult(universe, cfg, is_bt)
         is_panel = sub_panel(panel, symbols, p.in_sample_end)
         fp = data_fingerprint(
@@ -315,17 +324,17 @@ def run_study(study: StudyDefinition, panel: Panel, ledger: TrialLedger) -> Stud
             history_window=2, start_date=p.results_start,
         ),
     }
-    controls_is = {k: _slice(v, p.results_start, p.in_sample_end) for k, v in controls_full.items()}
+    controls_is = {k: slice_backtest(v, p.results_start, p.in_sample_end) for k, v in controls_full.items()}
 
     sensitivity = {}
     for name in [study.costs.decision, *study.costs.sensitivity]:
         bt = run_tsmom_backtest(champ_panel, champion.config, COST_PRESETS[name], p.results_start)
-        sensitivity[name] = _slice(bt, p.results_start, p.in_sample_end).metrics()
+        sensitivity[name] = slice_backtest(bt, p.results_start, p.in_sample_end).metrics()
 
     # 4. sealed holdout: champion and controls only, evaluated once
-    holdout = {"champion": _slice(full_runs[champ_idx], p.holdout_start, None).metrics()}
+    holdout = {"champion": slice_backtest(full_runs[champ_idx], p.holdout_start, None).metrics()}
     for k, v in controls_full.items():
-        holdout[k] = _slice(v, p.holdout_start, None).metrics()
+        holdout[k] = slice_backtest(v, p.holdout_start, None).metrics()
 
     yearly = {"champion": yearly_returns(full_runs[champ_idx])}
     for k, v in controls_full.items():
@@ -360,14 +369,14 @@ def run_study(study: StudyDefinition, panel: Panel, ledger: TrialLedger) -> Stud
 
 # --------------------------------------------------------------------------- report
 
-def _pct(x: float) -> str:
+def format_pct(x: float) -> str:
     return f"{x * 100:+.1f}%"
 
 
-def _metrics_row(name: str, m: Mapping[str, float]) -> str:
+def metrics_table_row(name: str, m: Mapping[str, float]) -> str:
     return (
-        f"| {name} | {_pct(m['cagr'])} | {m['vol_annual'] * 100:.1f}% | {m['sharpe_annual']:.2f} "
-        f"| {_pct(m['max_drawdown'])} | {m.get('turnover_annual', 0):.1f}x "
+        f"| {name} | {format_pct(m['cagr'])} | {m['vol_annual'] * 100:.1f}% | {m['sharpe_annual']:.2f} "
+        f"| {format_pct(m['max_drawdown'])} | {m.get('turnover_annual', 0):.1f}x "
         f"| {m.get('cost_drag_annual', 0) * 100:.1f}% | {m.get('avg_gross_exposure', 1):.2f} |"
     )
 
@@ -398,9 +407,9 @@ def render_report(r: StudyResult) -> str:
         f"registered configurations.",
         "",
         head, sep,
-        _metrics_row("champion", r.champion_in_sample),
+        metrics_table_row("champion", r.champion_in_sample),
     ]
-    lines += [_metrics_row(k, v) for k, v in r.controls_in_sample.items()]
+    lines += [metrics_table_row(k, v) for k, v in r.controls_in_sample.items()]
     lines += [
         "",
         f"- Deflated Sharpe: {r.dsr.deflated_sharpe_ratio:.3f} (expected max Sharpe of "
@@ -413,27 +422,27 @@ def render_report(r: StudyResult) -> str:
         "",
         head, sep,
     ]
-    lines += [_metrics_row(k, v) for k, v in r.cost_sensitivity.items()]
+    lines += [metrics_table_row(k, v) for k, v in r.cost_sensitivity.items()]
     lines += [
         "",
         f"## Sealed holdout ({s.periods.holdout_start} to {r.data_end}) - evaluated once",
         "",
         head, sep,
     ]
-    lines += [_metrics_row(k, v) for k, v in r.holdout.items()]
+    lines += [metrics_table_row(k, v) for k, v in r.holdout.items()]
     years = sorted({y for v in r.yearly.values() for y in v})
     arms = list(r.yearly)
     lines += ["", "## Calendar-year returns", "", "| Year | " + " | ".join(arms) + " |",
               "|---" * (len(arms) + 1) + "|"]
     for y in years:
         lines.append(f"| {y} | " + " | ".join(
-            _pct(r.yearly[a][y]) if y in r.yearly[a] else "-" for a in arms) + " |")
+            format_pct(r.yearly[a][y]) if y in r.yearly[a] else "-" for a in arms) + " |")
     lines += ["", "## All registered trials (in-sample, decision costs)", "",
               "| Trial | Sharpe | CAGR | Max DD | Turnover/yr |", "|---|---|---|---|---|"]
     for t in sorted(r.trials, key=lambda t: -t.sharpe_per_period):
         m = t.in_sample.metrics()
-        lines.append(f"| {t.label} | {m['sharpe_annual']:.2f} | {_pct(m['cagr'])} "
-                     f"| {_pct(m['max_drawdown'])} | {m['turnover_annual']:.1f}x |")
+        lines.append(f"| {t.label} | {m['sharpe_annual']:.2f} | {format_pct(m['cagr'])} "
+                     f"| {format_pct(m['max_drawdown'])} | {m['turnover_annual']:.1f}x |")
     lines += ["", "## Pre-registered prediction", "", s.prediction, "", "## Caveats", ""]
     lines += [f"- {c}" for c in s.caveats]
     lines += [
@@ -447,7 +456,20 @@ def render_report(r: StudyResult) -> str:
 
 
 __all__ = [
-    "StudyDefinition", "StudyError", "StudyResult", "build_panel",
-    "fetch_daily_history", "load_study", "read_daily_csv", "render_report", "run_study",
-    "sub_panel", "write_daily_csv",
+    "StudyDefinition",
+    "StudyError",
+    "StudyResult",
+    "build_panel",
+    "fetch_daily_history",
+    "fetch_history",
+    "format_pct",
+    "load_study",
+    "metrics_table_row",
+    "read_daily_csv",
+    "render_report",
+    "run_study",
+    "slice_backtest",
+    "sub_panel",
+    "write_daily_csv",
+    "yearly_returns",
 ]

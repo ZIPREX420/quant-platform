@@ -17,6 +17,8 @@ References (formulas implemented verbatim, tests pin known values):
 - Probability of Backtest Overfitting via Combinatorially Symmetric
   Cross-Validation: Bailey, Borwein, Lopez de Prado & Zhu, "The Probability of
   Backtest Overfitting", Journal of Computational Finance 20(4), 2017.
+- Combinatorial purged cross-validation with embargo: Lopez de Prado,
+  "Advances in Financial Machine Learning", Wiley 2018, ch. 7 and 12.
 
 Conventions: every Sharpe ratio here is PER PERIOD (not annualized) unless a
 name says otherwise; kurtosis is the raw fourth standardized moment (a normal
@@ -266,4 +268,92 @@ def probability_of_backtest_overfitting(
         n_blocks=n_blocks,
         logits=tuple(logits),
         performance_degradation_slope=slope,
+    )
+
+
+@dataclass(frozen=True)
+class CpcvResult:
+    n_splits: int
+    n_groups: int
+    test_groups: int
+    embargo: int
+    selected: tuple[int, ...]  # config index chosen on each split's train set
+    selected_test_sharpe: tuple[float, ...]
+    control_test_sharpe: dict[str, tuple[float, ...]]
+
+    def median_edge(self, control: str) -> float:
+        """Median over splits of (selected test Sharpe - control test Sharpe)."""
+        diffs = sorted(
+            a - b for a, b in zip(self.selected_test_sharpe, self.control_test_sharpe[control],
+                                  strict=True)
+        )
+        mid = len(diffs) // 2
+        return diffs[mid] if len(diffs) % 2 else (diffs[mid - 1] + diffs[mid]) / 2.0
+
+    def win_rate(self, control: str) -> float:
+        pairs = zip(self.selected_test_sharpe, self.control_test_sharpe[control], strict=True)
+        return sum(1 for a, b in pairs if a > b) / self.n_splits
+
+
+def _pooled_sharpe(col: Sequence[float], rows: Sequence[int]) -> float:
+    total = math.fsum(col[i] for i in rows)
+    total_sq = math.fsum(col[i] * col[i] for i in rows)
+    return _sharpe_from_sums(total, total_sq, len(rows))
+
+
+def cpcv_selection(
+    returns_by_config: Sequence[Sequence[float]],
+    control_returns: dict[str, Sequence[float]],
+    n_groups: int,
+    test_groups: int,
+    embargo: int,
+) -> CpcvResult:
+    """Combinatorial purged CV of a SELECTION procedure (pick the best train Sharpe).
+
+    Periods are cut into ``n_groups`` contiguous groups (remainder rows join
+    the last group). For every choice of ``test_groups`` groups, the
+    configuration with the best Sharpe on the remaining (train) periods is
+    selected - with ``embargo`` periods on both sides of every test group
+    removed from train, so serially correlated returns cannot leak across
+    the boundary - and its test-period Sharpe is compared with each control's
+    Sharpe on the same test periods. Strategies here have fixed parameters,
+    so selection is the only fitting step being cross-validated.
+    """
+    n_configs = len(returns_by_config)
+    if n_configs < 1:
+        raise OverfittingStatError("need at least one configuration")
+    length = len(returns_by_config[0])
+    series = [*returns_by_config, *control_returns.values()]
+    if any(len(col) != length for col in series):
+        raise OverfittingStatError("configs and controls must cover the same periods")
+    if not 1 <= test_groups < n_groups:
+        raise OverfittingStatError("need 1 <= test_groups < n_groups")
+    if embargo < 0:
+        raise OverfittingStatError("embargo must be non-negative")
+    size = length // n_groups
+    if size < 2 * embargo + 2:
+        raise OverfittingStatError(f"groups of {size} periods are too small for the embargo")
+    bounds = [(g * size, (g + 1) * size if g < n_groups - 1 else length) for g in range(n_groups)]
+
+    selected: list[int] = []
+    sel_sr: list[float] = []
+    ctrl_sr: dict[str, list[float]] = {k: [] for k in control_returns}
+    for test_ids in combinations(range(n_groups), test_groups):
+        test_rows = [i for g in test_ids for i in range(*bounds[g])]
+        banned = set(test_rows)
+        for g in test_ids:
+            lo, hi = bounds[g]
+            banned.update(range(max(0, lo - embargo), lo))
+            banned.update(range(hi, min(length, hi + embargo)))
+        train_rows = [i for i in range(length) if i not in banned]
+        train_sr = [_pooled_sharpe(col, train_rows) for col in returns_by_config]
+        best = max(range(n_configs), key=lambda k: (train_sr[k], -k))
+        selected.append(best)
+        sel_sr.append(_pooled_sharpe(returns_by_config[best], test_rows))
+        for name, col in control_returns.items():
+            ctrl_sr[name].append(_pooled_sharpe(col, test_rows))
+    return CpcvResult(
+        n_splits=len(selected), n_groups=n_groups, test_groups=test_groups, embargo=embargo,
+        selected=tuple(selected), selected_test_sharpe=tuple(sel_sr),
+        control_test_sharpe={k: tuple(v) for k, v in ctrl_sr.items()},
     )
