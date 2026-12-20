@@ -16,7 +16,8 @@ from pathlib import Path
 
 from quant_platform.portfolio.paper import PortfolioCycleError, load_portfolio_candidate
 from quant_platform.portfolio.replay import ReplayError, replay
-from quant_platform.portfolio.research import StudyError, build_panel, read_daily_csv
+from quant_platform.portfolio.research import StudyError
+from quant_platform.portfolio.research_execution import build_ohlc_panel, read_daily_ohlc_csv
 from quant_platform.portfolio.tsmom import TsmomError
 
 
@@ -35,8 +36,8 @@ def main(argv: list[str] | None = None) -> int:
             path = args.cache_dir / f"{symbol}-1d.csv"
             if not path.exists():
                 raise ReplayError(f"{path} missing - run quant-portfolio-research first")
-            rows[symbol] = read_daily_csv(path)
-        panel = build_panel(rows)
+            rows[symbol] = read_daily_ohlc_csv(path)
+        panel = build_ohlc_panel(rows)
         state_dir = args.state_dir or Path(tempfile.mkdtemp(prefix="portfolio-replay-"))
         result = replay(args.candidate, panel, rows, args.start, state_dir)
     except (ReplayError, StudyError, PortfolioCycleError, TsmomError, ValueError) as exc:

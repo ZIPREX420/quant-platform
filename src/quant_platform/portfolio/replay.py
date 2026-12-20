@@ -22,7 +22,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from quant_platform.data.binance_client import KlineBar
-from quant_platform.portfolio.backtest import Panel, run_tsmom_backtest, summarize
+from quant_platform.portfolio.backtest import (
+    MakerFirstExecution,
+    Panel,
+    run_tsmom_backtest,
+    summarize,
+)
 from quant_platform.portfolio.costs import COST_PRESETS
 from quant_platform.portfolio.paper import (
     PortfolioCycleReport,
@@ -38,19 +43,21 @@ class ReplayError(ValueError):
     """The replay cannot be run as requested. The message says why."""
 
 
+OhlcRow = tuple[str, float, float, float, float]  # date, open, high, low, close
+
+
 class HistoricalDailyClient:
     """Serves historical daily klines as the venue would have at ``now``."""
 
-    def __init__(self, rows_by_symbol: Mapping[str, Sequence[tuple[str, float, float]]]):
+    def __init__(self, rows_by_symbol: Mapping[str, Sequence[OhlcRow]]):
         self._bars: dict[str, list[KlineBar]] = {}
         for symbol, rows in rows_by_symbol.items():
             bars = []
-            for date, open_, close in rows:
+            for date, open_, high, low, close in rows:
                 start = datetime.fromisoformat(date).replace(tzinfo=timezone.utc)
                 bars.append(KlineBar(
                     open_time=start, close_time=start + DAY - timedelta(milliseconds=1),
-                    open=open_, high=max(open_, close), low=min(open_, close), close=close,
-                    volume=0.0,
+                    open=open_, high=high, low=low, close=close, volume=0.0,
                 ))
             self._bars[symbol] = bars
 
@@ -111,7 +118,7 @@ def _correlation(a: Sequence[float], b: Sequence[float]) -> float:
 def replay(
     candidate_path: Path | str,
     panel: Panel,
-    rows_by_symbol: Mapping[str, Sequence[tuple[str, float, float]]],
+    rows_by_symbol: Mapping[str, Sequence[OhlcRow]],
     start: str,
     state_dir: Path | str,
     starting_cash: float = 10_000.0,
@@ -141,17 +148,27 @@ def replay(
             candidate_path, state_path, state_dir / "executions.jsonl", client,
             starting_cash=starting_cash, now=now,
         ))
-    # Pre-trade equity at run k is marked at day k's open. pre(k+1)/pre(k) - 1
-    # = day k's trade costs plus open(k) -> open(k+1) drift: exactly the
-    # backtest's period-k return convention.
+    # Pre-trade equity at run k is marked at day k's open, after settling the
+    # previous day's maker-first limits. pre(k+1)/pre(k) - 1 = day k's trade
+    # costs plus open(k) -> open(k+1) drift: the backtest's period-k convention.
     equities = [r.equity_pre_trade for r in reports]
     replay_rets = [equities[i + 1] / equities[i] - 1.0 for i in range(len(equities) - 1)]
 
-    bt = run_tsmom_backtest(
-        Panel(panel.dates, {s: panel.opens[s] for s in candidate.universe},
-              {s: panel.closes[s] for s in candidate.universe}),
-        candidate.config, COST_PRESETS[candidate.costs], start_date=start,
+    sub = Panel(
+        panel.dates, {s: panel.opens[s] for s in candidate.universe},
+        {s: panel.closes[s] for s in candidate.universe},
+        highs=({s: panel.highs[s] for s in candidate.universe} if panel.highs else None),
+        lows=({s: panel.lows[s] for s in candidate.universe} if panel.lows else None),
     )
+    execution = None
+    if candidate.execution.mode == "maker-first":
+        execution = MakerFirstExecution(
+            maker=COST_PRESETS[candidate.execution.maker_costs],  # type: ignore[index]
+            taker=COST_PRESETS[candidate.costs],
+            trade_through=candidate.execution.trade_through_bp / 10_000.0,
+        )
+    bt = run_tsmom_backtest(sub, candidate.config, COST_PRESETS[candidate.costs],
+                            start_date=start, execution=execution)
     bt_by_date = dict(zip(bt.dates, bt.returns, strict=True))
     period_dates = days[:-1]
     if any(d not in bt_by_date for d in period_dates):

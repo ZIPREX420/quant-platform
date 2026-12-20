@@ -183,18 +183,21 @@ def test_never_leverages_or_shorts(tmp_path):
 
 def test_replay_reproduces_backtest_when_overlay_is_inert(tmp_path):
     from quant_platform.portfolio.replay import ReplayError, replay
-    from quant_platform.portfolio.research import build_panel
+    from quant_platform.portfolio.research_execution import build_ohlc_panel
 
     n = 120
     a = [100 * 1.004**i * (1 + 0.03 * math.sin(i / 3)) for i in range(n)]
     b = [80 * 0.998**i * (1 + 0.02 * math.cos(i / 4)) for i in range(n)]
     rows = {}
     for sym, closes in (("AAAUSDT", a), ("BBBUSDT", b)):
-        rows[sym] = [((D0 + DAY * i).strftime("%Y-%m-%d"), closes[i - 1] if i else closes[0],
-                      closes[i]) for i in range(n)]
+        rows[sym] = []
+        for i in range(n):
+            o = closes[i - 1] if i else closes[0]
+            rows[sym].append(((D0 + DAY * i).strftime("%Y-%m-%d"), o,
+                              max(o, closes[i]) * 1.002, min(o, closes[i]) * 0.998, closes[i]))
     path = candidate(tmp_path, drawdown_derisk_pct=50, drawdown_halt_pct=80, min_trade_notional=0)
     start = (D0 + DAY * 40).strftime("%Y-%m-%d")
-    result = replay(path, build_panel(rows), rows, start, tmp_path / "replay")
+    result = replay(path, build_ohlc_panel(rows), rows, start, tmp_path / "replay")
     s = result.summary()
     assert s["orders"] > 0
     assert s["correlation"] > 0.9999
@@ -202,4 +205,102 @@ def test_replay_reproduces_backtest_when_overlay_is_inert(tmp_path):
     # backtest charges N*s on notional, and weights drift between whole units
     assert s["replay_total_return"] == pytest.approx(s["backtest_total_return"], abs=5e-4)
     with pytest.raises(ReplayError, match="fresh state"):
-        replay(path, build_panel(rows), rows, start, tmp_path / "replay")
+        replay(path, build_ohlc_panel(rows), rows, start, tmp_path / "replay")
+
+
+def maker_candidate(tmp_path, **risk):
+    path = candidate(tmp_path, **risk)
+    data = json.loads(path.read_text())
+    data["execution"] = {"mode": "maker-first", "maker_costs": "kraken-spot-maker"}
+    path.write_text(json.dumps(data))
+    return path
+
+
+def test_maker_first_posts_then_settles_at_the_limit(tmp_path):
+    n = 40
+    up = wiggle_trend(n + 1, 1.01)
+    client = FakeClient({"AAAUSDT": up[:n], "BBBUSDT": wiggle_trend(n, 0.99)})
+    path = maker_candidate(tmp_path)
+    first = run(tmp_path, client, n, cand=path)
+    assert first.action == "orders-posted" and first.orders == 1
+    store = PortfolioStateStore(tmp_path / "state.json")
+    pending = store.load().pending
+    assert len(pending) == 1 and store.load().units == {}
+    # rerun on the same bar: the limit is still resting, nothing settles
+    assert run(tmp_path, client, n, cand=path).action == "marked"
+    assert len(store.load().pending) == 1
+    # next day: FakeClient bars trade 1% through every open -> maker fill at the limit
+    client.closes = {"AAAUSDT": up, "BBBUSDT": wiggle_trend(n + 1, 0.99)}
+    second = run(tmp_path, client, n + 1, cand=path)
+    assert second.settled == 1 and second.maker_fills == 1
+    fill = ExecutionAudit(tmp_path / "audit.jsonl").records()[0].fill
+    assert fill["fill_price"] == pytest.approx(pending[0].limit_price * (1 + 0.0005))
+
+
+def test_maker_first_missed_limit_falls_back_to_taker_at_close(tmp_path):
+    n = 40
+    up = wiggle_trend(n + 1, 1.01)
+    client = FakeClient({"AAAUSDT": up[:n], "BBBUSDT": wiggle_trend(n, 0.99)})
+    path = maker_candidate(tmp_path)
+    run(tmp_path, client, n, cand=path)
+    limit = PortfolioStateStore(tmp_path / "state.json").load().pending[0].limit_price
+
+    class RunAway(FakeClient):
+        def klines(self, *a, **k):
+            bars = super().klines(*a, **k)
+            out = []
+            for b in bars:
+                if b.open_time == D0 + DAY * (n - 1):  # the resting day never dips
+                    b = b.model_copy(update={"low": limit * 0.9999, "high": b.close * 1.05,
+                                             "close": limit * 1.03})
+                out.append(b)
+            return out
+
+    runaway = RunAway({"AAAUSDT": up, "BBBUSDT": wiggle_trend(n + 1, 0.99)})
+    report = run(tmp_path, runaway, n + 1, cand=path)
+    assert report.settled == 1 and report.maker_fills == 0
+    rec = ExecutionAudit(tmp_path / "audit.jsonl").records()[0]
+    assert rec.fill["fill_price"] == pytest.approx(limit * 1.03 * (1 + 0.0005))
+    assert rec.fill["fee"] == pytest.approx(rec.fill["requested_notional"] * 0.004, rel=1e-6)
+
+
+def test_maker_first_halt_never_waits(tmp_path):
+    n = 40
+    up = wiggle_trend(n, 1.01)
+    client = FakeClient({"AAAUSDT": up, "BBBUSDT": up})
+    taker_path = candidate(tmp_path)
+    run(tmp_path, client, n, cand=taker_path)  # build a position with immediate fills
+    store = PortfolioStateStore(tmp_path / "state.json")
+    state = store.load()
+    store.save(state.model_copy(update={"peak_equity": state.peak_equity * 2}))
+    path = maker_candidate(tmp_path)
+    client.closes = {s: wiggle_trend(n + 1, 1.01) for s in client.closes}
+    report = run(tmp_path, client, n + 1, cand=path)
+    assert report.action == "halted"
+    assert store.load().units == {} and store.load().pending == ()
+
+
+def test_replay_reproduces_maker_first_backtest(tmp_path):
+    from quant_platform.portfolio.replay import replay
+    from quant_platform.portfolio.research_execution import build_ohlc_panel
+
+    n = 160
+    a = [100 * 1.004**i * (1 + 0.03 * math.sin(i / 3)) for i in range(n)]
+    b = [80 * 0.999**i * (1 + 0.02 * math.cos(i / 4)) for i in range(n)]
+    rows = {}
+    for k, (sym, closes) in enumerate((("AAAUSDT", a), ("BBBUSDT", b))):
+        rows[sym] = []
+        for i in range(n):
+            o = closes[i - 1] if i else closes[0]
+            dip = 0.999 if (i + k) % 3 else 0.9999  # every third day the limit is missed
+            rows[sym].append(((D0 + DAY * i).strftime("%Y-%m-%d"), o,
+                              max(o, closes[i]) * 1.001, min(o * dip, closes[i]), closes[i]))
+    path = maker_candidate(tmp_path, drawdown_derisk_pct=50, drawdown_halt_pct=80,
+                           min_trade_notional=0)
+    start = (D0 + DAY * 40).strftime("%Y-%m-%d")
+    result = replay(path, build_ohlc_panel(rows), rows, start, tmp_path / "replay")
+    s = result.summary()
+    assert sum(r.maker_fills for r in result.reports) > 0
+    assert sum(r.settled - r.maker_fills for r in result.reports) > 0
+    assert s["correlation"] > 0.999
+    assert s["replay_total_return"] == pytest.approx(s["backtest_total_return"], abs=2e-3)

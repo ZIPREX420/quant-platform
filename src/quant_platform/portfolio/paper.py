@@ -11,9 +11,16 @@ One cycle, run shortly after the UTC daily close:
 4. apply the deterministic, non-bypassable risk overlay: data-sanity freeze,
    drawdown de-risking, drawdown halt, per-asset/gross caps (from the
    config), no leverage, cash-limited buys, minimum trade size;
-5. route each rebalance trade through ``PaperExchange`` at the candidate's
-   cost preset, append one audit record per order, then save state
-   atomically (audit before state, same crash-detectability rule as M9).
+5. execute each rebalance trade through ``PaperExchange``:
+   - ``execution: "taker"``: immediately at the live price, taker costs;
+   - ``execution: "maker-first"`` (pre-registered E1 rule, adopted after
+     docs/research/execution-maker-first-study-v1.md passed): post a limit at
+     the live price (= the day's open) and settle it on the NEXT cycle from
+     that day's closed bar - maker fill at the limit iff the bar traded
+     through it by ``trade_through_bp``, else a taker fill at the bar's
+     close. Risk-overlay halts never wait: they always execute as taker;
+6. append one audit record per fill, then save state atomically (audit
+   before state, same crash-detectability rule as M9).
 
 Idempotent per closed bar: a second run on the same daily bar only marks to
 market. A halted sleeve stays flat until a human archives the state file.
@@ -26,7 +33,14 @@ import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from quant_platform.execution.paper import ExecutionMode, PaperAccount, PaperExchange
 from quant_platform.execution.session import AuditRecord, ExecutionAudit
@@ -34,7 +48,7 @@ from quant_platform.portfolio.costs import COST_PRESETS
 from quant_platform.portfolio.tsmom import TsmomConfig, apply_rebalance_band, target_weights
 from quant_platform.risk.engine import OrderRequest, Side
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 MAX_DAILY_JUMP_PCT = 40.0  # a daily close-to-close move beyond this freezes the cycle
 DAY = timedelta(days=1)
 
@@ -61,6 +75,20 @@ class PortfolioTracking(BaseModel):
     journal_ref: str | None = None
 
 
+class PortfolioExecution(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mode: str = Field(default="taker", pattern="^(taker|maker-first)$")
+    maker_costs: str | None = None
+    trade_through_bp: float = Field(default=5.0, ge=0, le=100)
+
+    @model_validator(mode="after")
+    def _maker_costs(self) -> PortfolioExecution:
+        if self.mode == "maker-first" and self.maker_costs not in COST_PRESETS:
+            raise ValueError("maker-first execution needs a known maker_costs preset")
+        return self
+
+
 class PortfolioCandidate(BaseModel):
     """A weight-based sleeve under forward test on paper (candidate tier only)."""
 
@@ -73,7 +101,8 @@ class PortfolioCandidate(BaseModel):
     universe: tuple[str, ...] = Field(min_length=1, max_length=20)
     config: TsmomConfig
     risk: PortfolioRisk
-    costs: str
+    costs: str  # taker preset: immediate fills, maker-first fallbacks, halts
+    execution: PortfolioExecution = Field(default_factory=PortfolioExecution)
     tracking: PortfolioTracking
     tier: str = Field(default="candidate", pattern="^candidate$")
 
@@ -107,6 +136,28 @@ def load_portfolio_candidate(path: Path | str) -> PortfolioCandidate:
         raise PortfolioCycleError(f"{path.name}: refused: {exc}") from exc
 
 
+class PendingOrder(BaseModel):
+    """A maker-first limit resting through ``fill_day`` (settled next cycle)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    symbol: str
+    side: Side
+    limit_price: float = Field(gt=0)
+    quantity: float | None = Field(default=None, gt=0)  # sells: exact units
+    notional: float | None = Field(default=None, gt=0)  # buys: quote amount
+    fill_day: str  # UTC date of the bar the limit rests in
+    reason: str = ""
+
+    @model_validator(mode="after")
+    def _shape(self) -> PendingOrder:
+        if (self.side is Side.SELL) != (self.quantity is not None) or (
+            (self.side is Side.BUY) != (self.notional is not None)
+        ):
+            raise ValueError("sells carry quantity, buys carry notional")
+        return self
+
+
 class PortfolioState(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -121,6 +172,7 @@ class PortfolioState(BaseModel):
     last_decision_bar: str | None = None
     cycle_count: int = Field(default=0, ge=0)
     halted: bool = False
+    pending: tuple[PendingOrder, ...] = ()
 
 
 class PortfolioStateStore:
@@ -164,6 +216,8 @@ class PortfolioCycleReport(BaseModel):
     target_weights: dict[str, float]
     weights_after: dict[str, float]
     orders: int
+    settled: int = 0  # maker-first limits from the previous cycle settled now
+    maker_fills: int = 0
     trend_strength: dict[str, float] = Field(default_factory=dict)  # signal diagnostics
     ex_ante_vol_annual: float | None = None
 
@@ -212,6 +266,73 @@ def _sanity(closed: dict[str, list], now: datetime) -> tuple[str | None, list[di
     return decision_bar, checks
 
 
+def _audit_fill(audit: ExecutionAudit, candidate: PortfolioCandidate, symbol: str, side: Side,
+                requested: float, fill, check: dict, equity_after: float) -> None:
+    audit.append(AuditRecord(
+        mode=ExecutionMode.PAPER, tier=candidate.tier, strategy_id=candidate.id,
+        symbol=symbol, side=side, requested_notional=round(requested, 8), approved=True,
+        approved_notional=round(fill.requested_notional, 8), checks=[check],
+        fill=fill.model_dump(mode="json"), equity_after=round(equity_after, 8)))
+
+
+def _settle_pending(
+    pending: tuple[PendingOrder, ...],
+    closed: dict[str, list],
+    account: PaperAccount,
+    candidate: PortfolioCandidate,
+    audit: ExecutionAudit,
+    price: dict[str, float],
+) -> tuple[list[PendingOrder], int, int]:
+    """Settle limits whose resting day has closed: (still pending, settled, maker fills).
+
+    Sells settle before buys so freed cash funds the buys; a buy is capped by
+    the cash available at settlement (no leverage, ever)."""
+    taker = COST_PRESETS[candidate.costs]
+    maker = COST_PRESETS[candidate.execution.maker_costs or candidate.costs]
+    tt = candidate.execution.trade_through_bp / 10_000.0
+    keep: list[PendingOrder] = []
+    settled = maker_fills = 0
+    for order in sorted(pending, key=lambda o: o.side is Side.BUY):
+        bar = next((b for b in closed[order.symbol]
+                    if b.open_time.strftime("%Y-%m-%d") == order.fill_day), None)
+        if bar is None:
+            keep.append(order)
+            continue
+        if order.side is Side.BUY:
+            through = bar.low <= order.limit_price * (1.0 - tt)
+        else:
+            through = bar.high >= order.limit_price * (1.0 + tt)
+        px = order.limit_price if through else bar.close
+        model = maker if through else taker
+        exchange = PaperExchange(fee_rate=model.fee_rate, slippage_rate=model.slippage_rate)
+        check = {"name": "maker_first", "passed": True,
+                 "detail": (f"limit {order.limit_price:g} {'traded through' if through else 'missed'}"
+                            f" on {order.fill_day}; {'maker at limit' if through else 'taker at close'}"
+                            f"; {order.reason}")}
+        if order.side is Side.SELL:
+            qty = min(order.quantity or 0.0, account.positions.get(order.symbol, 0.0))
+            if qty <= 0:
+                continue
+            fill = exchange.execute(OrderRequest(strategy_id=candidate.id, symbol=order.symbol,
+                                                 side=Side.SELL, notional=qty * px), px,
+                                    quantity=qty)
+            requested = qty * px
+        else:
+            budget = account.cash / (1.0 + model.per_side)
+            notional = min(order.notional or 0.0, budget)
+            if notional < max(candidate.risk.min_trade_notional, 1e-9):
+                continue
+            fill = exchange.execute(OrderRequest(strategy_id=candidate.id, symbol=order.symbol,
+                                                 side=Side.BUY, notional=notional), px)
+            requested = order.notional or 0.0
+        account.apply(fill)
+        settled += 1
+        maker_fills += int(through)
+        _audit_fill(audit, candidate, order.symbol, order.side, requested, fill, check,
+                    account.equity(price))
+    return keep, settled, maker_fills
+
+
 def run_portfolio_cycle(
     candidate_path: Path | str,
     state_path: Path | str,
@@ -233,7 +354,8 @@ def run_portfolio_cycle(
         raise PortfolioCycleError(
             f"state belongs to {state.candidate_id!r}, not {candidate.id!r} - refusing"
         )
-    unknown = sorted(set(state.units) - set(candidate.universe))
+    unknown = sorted(({*state.units} | {o.symbol for o in state.pending})
+                     - set(candidate.universe))
     if unknown:
         raise PortfolioCycleError(
             f"state holds {unknown} outside the candidate universe - close them explicitly"
@@ -257,6 +379,12 @@ def run_portfolio_cycle(
     account = PaperAccount(state.starting_cash)
     account.cash = state.cash
     account.positions = dict(state.units)
+    audit = ExecutionAudit(audit_path)
+
+    # 2. settle yesterday's maker-first limits from yesterday's closed bar
+    pending, settled, maker_fills = _settle_pending(
+        state.pending, closed, account, candidate, audit, price)
+
     equity = account.equity(price)
     peak = max(state.peak_equity, equity)
     drawdown_pct = (equity / peak - 1.0) * 100.0
@@ -264,7 +392,8 @@ def run_portfolio_cycle(
 
     decision_bar, checks = _sanity(closed, now)
 
-    diagnostics: dict = {}
+    diagnostics: dict = {"settled": settled, "maker_fills": maker_fills}
+    new_pending: list[PendingOrder] = list(pending)
 
     def finish(action: str, reason: str, target: dict[str, float], orders: int,
                decided: bool, halted: bool) -> PortfolioCycleReport:
@@ -275,7 +404,7 @@ def run_portfolio_cycle(
             units={s: round(q, 12) for s, q in account.positions.items()},
             peak_equity=round(max(peak, eq), 8),
             last_decision_bar=decision_bar if decided else state.last_decision_bar,
-            cycle_count=state.cycle_count + 1, halted=halted,
+            cycle_count=state.cycle_count + 1, halted=halted, pending=tuple(new_pending),
         )
         report = PortfolioCycleReport(
             candidate_id=candidate.id, ran_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -303,15 +432,18 @@ def run_portfolio_cycle(
     if not all(c["passed"] for c in checks):
         failed = "; ".join(c["detail"] for c in checks if not c["passed"])
         return finish("frozen", f"data sanity: {failed}", current_w, 0, False, False)
+    if pending:
+        return finish("frozen", f"{len(pending)} limit order(s) could not be settled: their "
+                      f"day has no closed bar", current_w, 0, False, False)
 
-    # 2. signal: the shared implementation, on closed bars only
+    # 3. signal: the shared implementation, on closed bars only
     window = _aligned_closes(closed, decision_bar, need + 5)
     decision = target_weights(window, candidate.config)
     target = dict(decision.weights)
     diagnostics["trend_strength"] = {s: round(a.strength, 4) for s, a in decision.assets.items()}
     diagnostics["ex_ante_vol_annual"] = round(decision.ex_ante_vol_annual_uncapped, 4)
 
-    # 3. deterministic risk overlay (only ever reduces exposure)
+    # 4. deterministic risk overlay (only ever reduces exposure)
     halted = drawdown_pct <= -candidate.risk.drawdown_halt_pct
     reason = "rebalance"
     if halted:
@@ -322,11 +454,14 @@ def run_portfolio_cycle(
         reason = f"drawdown {drawdown_pct:.1f}% beyond -{candidate.risk.drawdown_derisk_pct}%: half risk"
     target = apply_rebalance_band(current_w, target, candidate.config.rebalance_band)
 
-    # 4. orders: sells first (frees cash), buys capped by available cash
+    # 5. orders: sells first (frees cash), buys capped by available cash.
+    #    maker-first posts limits for next-cycle settlement; halts never wait.
+    immediate = halted or candidate.execution.mode == "taker"
     costs = COST_PRESETS[candidate.costs]
     exchange = PaperExchange(fee_rate=costs.fee_rate, slippage_rate=costs.slippage_rate)
-    audit = ExecutionAudit(audit_path)
+    today = now.strftime("%Y-%m-%d")
     deltas = {s: (target.get(s, 0.0) - current_w[s]) * equity for s in candidate.universe}
+    cash_after_sells = account.cash
     orders = 0
     for symbol in sorted(deltas, key=lambda s: deltas[s]):  # most negative (sells) first
         delta = deltas[symbol]
@@ -339,34 +474,46 @@ def run_portfolio_cycle(
             qty = held if target.get(symbol, 0.0) == 0.0 else min(held, -delta / price[symbol])
             if qty <= 0:
                 continue
-            notional = qty * price[symbol]
+            if not immediate:
+                new_pending.append(PendingOrder(symbol=symbol, side=side,
+                                                limit_price=price[symbol], quantity=qty,
+                                                fill_day=today, reason=reason))
+                cash_after_sells += qty * price[symbol] * (1.0 - costs.per_side)
+                orders += 1
+                continue
             fill = exchange.execute(
                 OrderRequest(strategy_id=candidate.id, symbol=symbol, side=side,
-                             notional=notional), price[symbol], quantity=qty)
+                             notional=qty * price[symbol]), price[symbol], quantity=qty)
         else:
-            budget = account.cash / (1.0 + costs.per_side)
+            available = account.cash if immediate else cash_after_sells
+            budget = available / (1.0 + costs.per_side)
             notional = min(delta, budget)
             if notional < max(candidate.risk.min_trade_notional, 1e-9):
                 if delta >= candidate.risk.min_trade_notional:
-                    check = {"name": "cash_available", "passed": False,
-                             "detail": f"needed {delta:.2f}, cash budget {budget:.2f}"}
                     audit.append(AuditRecord(
                         mode=ExecutionMode.PAPER, tier=candidate.tier, strategy_id=candidate.id,
                         symbol=symbol, side=side, requested_notional=round(delta, 8),
-                        approved=False, approved_notional=0.0, checks=[check]))
+                        approved=False, approved_notional=0.0,
+                        checks=[{"name": "cash_available", "passed": False,
+                                 "detail": f"needed {delta:.2f}, cash budget {budget:.2f}"}]))
+                continue
+            if not immediate:
+                new_pending.append(PendingOrder(symbol=symbol, side=side,
+                                                limit_price=price[symbol], notional=notional,
+                                                fill_day=today, reason=reason))
+                cash_after_sells -= notional * (1.0 + costs.per_side)
+                orders += 1
                 continue
             fill = exchange.execute(
                 OrderRequest(strategy_id=candidate.id, symbol=symbol, side=side,
                              notional=notional), price[symbol])
         account.apply(fill)
         orders += 1
-        audit.append(AuditRecord(
-            mode=ExecutionMode.PAPER, tier=candidate.tier, strategy_id=candidate.id,
-            symbol=symbol, side=side, requested_notional=round(abs(delta), 8), approved=True,
-            approved_notional=round(fill.requested_notional, 8), checks=[check],
-            fill=fill.model_dump(mode="json"), equity_after=round(account.equity(price), 8)))
+        _audit_fill(audit, candidate, symbol, side, abs(delta), fill, check,
+                    account.equity(price))
     if account.cash < -1e-6 or any(q < -1e-12 for q in account.positions.values()):
         raise PortfolioCycleError("invariant violated: negative cash or short spot position")
     if not math.isfinite(account.equity(price)):
         raise PortfolioCycleError("invariant violated: non-finite equity")
-    return finish("halted" if halted else "rebalanced", reason, target, orders, True, halted)
+    action = "halted" if halted else ("rebalanced" if immediate else "orders-posted")
+    return finish(action, reason, target, orders, True, halted)
