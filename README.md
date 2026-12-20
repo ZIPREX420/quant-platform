@@ -14,10 +14,29 @@ consumed as external systems — see ../../docs/architecture/repository-map.md.
 - src/quant_platform/execution      — execution adapters (paper-first; live gated by Phase 10 criteria)
 - src/quant_platform/api            — platform APIs
 - src/quant_platform/monitoring     — observability
+- src/quant_platform/portfolio      — weight-based multi-asset sleeves: vol-targeted TSMOM signal
+                                      (single implementation shared by research + paper), daily
+                                      portfolio backtester, venue cost presets, paper cycle
+- src/quant_platform/validation     — protocol tooling incl. overfitting statistics (PSR, DSR,
+                                      MinTRL, PBO/CSCV) and the append-only trial ledger
 - tests/                            — unit + integration (run: PYTHONPATH=src pytest)
 - config/strategies/                — ADR-0005 strategy artifacts + JSON Schema
+- config/research/                  — pre-registered study definitions (grid, periods, gates)
+- config/portfolio-candidates/      — portfolio sleeves under forward test (paper only)
+- docs/research/                    — generated study reports
 - deploy/                           — deployment definitions
 
 ## Principles
 Correctness, reliability, security, statistical rigor. No profitability claims.
 Every strategy is untrusted until validated (workspace docs/validation/).
+
+## Portfolio sleeve workflow
+1. Pre-register a study in config/research/ (hypothesis, grid, periods, gates) BEFORE running it.
+2. `quant-portfolio-research --study <file>` logs every trial to the trial ledger, deflates the
+   champion's Sharpe by the full trial count, checks PBO, compares against control arms, and
+   evaluates the sealed holdout once. Exit 0 = PASS, 3 = FAIL (a valid outcome), 2 = refused.
+3. Register the result as a portfolio candidate with a falsifiable prediction, then run
+   `quant-portfolio-cycle --candidate <file>` once a day after 00:00 UTC (paper only).
+
+Market data note: api.binance.com refuses some regions; `--spot-base-url
+https://data-api.binance.vision` serves the same public market data.

@@ -157,18 +157,23 @@ class BinanceClient:
         limit: int = 500,
         include_unclosed: bool = False,
         now: datetime | None = None,
+        start_time_ms: int | None = None,
     ) -> list[KlineBar]:
-        """Latest ``limit`` spot klines, oldest first, unclosed final bar dropped."""
+        """Spot klines, oldest first, unclosed final bar dropped.
+
+        Without ``start_time_ms``: the latest ``limit`` bars. With it: up to
+        ``limit`` bars opening at/after that instant (pagination for history).
+        """
         if interval not in SUPPORTED_INTERVALS:
             raise BinanceClientError(
                 f"unsupported interval {interval!r}; supported: {SUPPORTED_INTERVALS}"
             )
         if not 1 <= limit <= MAX_LIMIT:
             raise BinanceClientError(f"limit must be in [1, {MAX_LIMIT}], got {limit}")
-        rows = self._get(
-            self._spot, "/api/v3/klines",
-            {"symbol": symbol, "interval": interval, "limit": limit},
-        )
+        params: dict = {"symbol": symbol, "interval": interval, "limit": limit}
+        if start_time_ms is not None:
+            params["startTime"] = start_time_ms
+        rows = self._get(self._spot, "/api/v3/klines", params)
         bars: list[KlineBar] = []
         for row in rows:
             try:
