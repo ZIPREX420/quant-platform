@@ -84,3 +84,36 @@ def test_deflation_pools_several_families(tmp_path):
     ledger.record("b", {"x": 1}, "fp", 0.03, 100, 365)  # same config, other family
     assert ledger.deflation_inputs(["a", "b"])[0] == 3
     assert ledger.deflation_inputs("a")[0] == 2
+
+
+def test_hand_edited_sharpe_is_detected(tmp_path):
+    """Regression: editing a row's Sharpe (not its config) used to go unnoticed."""
+    path = tmp_path / "ledger.jsonl"
+    ledger = TrialLedger(path)
+    ledger.record("f", {"a": 1}, "fp", 0.01, 100, 365)
+    row = json.loads(path.read_text())
+    row["sharpe_per_period"] = 9.9
+    path.write_text(json.dumps(row) + "\n")
+    with pytest.raises(LedgerError, match="row_hash mismatch"):
+        ledger.records()
+
+
+def test_require_families_refuses_partial_history(tmp_path):
+    ledger = TrialLedger(tmp_path / "ledger.jsonl")
+    ledger.record("a", {"x": 1}, "fp", 0.01, 100, 365)
+    ledger.require_families(["a"])
+    with pytest.raises(LedgerError, match=r"no trials for \['b'\]"):
+        ledger.require_families(["a", "b"])
+
+
+def test_repository_ledger_is_intact_and_complete():
+    """The tracked ledger must load, verify every row, and hold every pooled family."""
+    from pathlib import Path
+
+    from quant_platform.validation.trial_ledger import DEFAULT_LEDGER_PATH
+
+    repo = Path(__file__).resolve().parents[2]
+    ledger = TrialLedger(repo / DEFAULT_LEDGER_PATH)
+    pooled = ["tsmom-portfolio-v1", "tsmom-multisignal-v1", "carry-basis-v1"]
+    ledger.require_families(pooled)
+    assert ledger.deflation_inputs(pooled)[0] == 32

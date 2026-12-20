@@ -111,6 +111,7 @@ def run_carry_study(
     kraken_funding: Mapping[str, Sequence[tuple[str, float]]],
     ledger: TrialLedger,
 ) -> CarryResult:
+    ledger.require_families([f for f in study.deflation_families if f != study.family])
     start = study.periods["results_start"]
     end = results_end({s: funding.get(s, ()) for s in study.all_symbols()})
     spot_costs = COST_PRESETS["kraken-spot-taker"]

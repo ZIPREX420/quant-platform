@@ -116,7 +116,7 @@ def test_carry_study_runner_end_to_end(tmp_path):
         render_carry_report,
         run_carry_study,
     )
-    from quant_platform.validation.trial_ledger import TrialLedger
+    from quant_platform.validation.trial_ledger import LedgerError, TrialLedger
 
     repo = Path(__file__).resolve().parents[2]
     spec = json.loads((repo / "config/research/carry-basis-study-v1.json").read_text())
@@ -133,9 +133,13 @@ def test_carry_study_runner_end_to_end(tmp_path):
                "ETHUSDT": events(n, lambda i: 0.00015 if (i // 60) % 2 == 0 else -0.00005)}
     kraken = {"BTCUSDT": [(t, r / 8) for t, r in funding["BTCUSDT"][-300:]], "ETHUSDT": []}
     ledger = TrialLedger(tmp_path / "ledger.jsonl")
+    with pytest.raises(LedgerError, match="no trials for"):
+        run_carry_study(study, spot, perp, funding, kraken, ledger)  # pooled families absent
+    ledger.record("tsmom-portfolio-v1", {"h7": 1}, "fp", 0.03, 1000, 365.0)
+    ledger.record("tsmom-multisignal-v1", {"h8": 1}, "fp", 0.04, 1000, 365.0)
     result = run_carry_study(study, spot, perp, funding, kraken, ledger)
     assert len(result.trials) == 4
-    assert result.n_trials == 4  # no other family in this temp ledger
+    assert result.n_trials == 6  # 4 carry trials + one seeded trial per pooled family
     assert set(result.gates) == {"deflated_sharpe", "pbo", "regime_2025_plus"}
     b, k, _ = result.venue_check["BTCUSDT"]
     assert k == pytest.approx(b / 8, rel=0.05)

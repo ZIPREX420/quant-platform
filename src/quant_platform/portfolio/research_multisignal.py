@@ -297,6 +297,7 @@ def run_multisignal_study(
     funding: Mapping[str, Sequence[tuple[str, float]]],
     ledger: TrialLedger,
 ) -> H8Result:
+    ledger.require_families([f for f in study.deflation_families if f != study.family])
     panel = bar_build.panel
     start = study.periods["results_start"]
     decision = COST_PRESETS[study.costs["decision"]]

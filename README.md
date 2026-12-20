@@ -32,7 +32,9 @@ Every strategy is untrusted until validated (workspace docs/validation/).
 
 ## Portfolio sleeve workflow
 1. Pre-register a study in config/research/ (hypothesis, grid, periods, gates) BEFORE running it.
-2. `quant-portfolio-research --study <file>` logs every trial to the trial ledger, deflates the
+2. `quant-portfolio-research --study <file>` logs every trial to the trial ledger
+   (`research/trial-ledger.jsonl`, tracked in git, every row hash-verified - commit the
+   rows a run appends; studies that pool earlier families refuse a ledger missing them), deflates the
    champion's Sharpe by the full trial count, checks PBO, compares against control arms, and
    evaluates the sealed holdout once. Exit 0 = PASS, 3 = FAIL (a valid outcome), 2 = refused.
    Studies with `"kind": "multisignal-v1"` run on 4h bars plus the funding archive

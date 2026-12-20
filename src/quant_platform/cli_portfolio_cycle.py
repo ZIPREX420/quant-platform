@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 from quant_platform.data.binance_client import SPOT_BASE_URL, BinanceClient, BinanceClientError
+from quant_platform.execution.cyclelock import CycleLockBusy
 from quant_platform.portfolio.paper import (
     PortfolioCycleError,
     load_portfolio_candidate,
@@ -39,7 +40,7 @@ def main(argv: list[str] | None = None) -> int:
                 client,
                 starting_cash=args.starting_cash,
             )
-    except (PortfolioCycleError, TsmomError, BinanceClientError) as exc:
+    except (PortfolioCycleError, TsmomError, BinanceClientError, CycleLockBusy) as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
     print(report.summary_line())

@@ -37,6 +37,9 @@ def main(argv: list[str] | None = None) -> int:
             if not path.exists():
                 raise ReplayError(f"{path} missing - run quant-portfolio-research first")
             rows[symbol] = read_daily_ohlc_csv(path)
+            if not rows[symbol]:
+                raise ReplayError(f"{path} has no data rows - re-run quant-portfolio-research "
+                                  f"with --refresh")
         panel = build_ohlc_panel(rows)
         state_dir = args.state_dir or Path(tempfile.mkdtemp(prefix="portfolio-replay-"))
         result = replay(args.candidate, panel, rows, args.start, state_dir)

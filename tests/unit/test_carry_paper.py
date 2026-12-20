@@ -153,3 +153,21 @@ def test_kraken_futures_tickers_parsing():
     assert parse_tickers_payload(payload) == {"PF_XBTUSD": 46564.05}
     with pytest.raises(KrakenFuturesError):
         parse_tickers_payload({"result": "error"})
+
+
+def test_marked_run_says_why_signals_are_absent(tmp_path):
+    """Regression: the second run of the day printed an empty 'funding/yr' field."""
+    run(tmp_path, FakeMarket(hourly_rate=0.00001), T0 + timedelta(minutes=5))
+    again = run(tmp_path, FakeMarket(hourly_rate=0.00001), T0 + timedelta(minutes=30))
+    assert again.action == "marked"
+    assert "not evaluated (already decided today)" in again.summary_line()
+
+
+def test_carry_rejects_bad_starting_cash_and_concurrent_runs(tmp_path):
+    from quant_platform.execution.cyclelock import CycleLockBusy, cycle_lock
+
+    with pytest.raises(PortfolioCycleError, match="starting cash"):
+        run_carry_cycle(cand(tmp_path), tmp_path / "state.json", tmp_path / "a.jsonl",
+                        FakeMarket(), starting_cash=0.0, now=T0)
+    with cycle_lock(tmp_path / "state.json"), pytest.raises(CycleLockBusy):
+        run(tmp_path, FakeMarket(), T0)

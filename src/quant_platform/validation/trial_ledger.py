@@ -11,6 +11,9 @@ Integrity rules (fail-closed, unlike best-effort telemetry sidecars):
 - rows are appended and fsync'd; nothing ever rewrites or deletes a row;
 - a malformed row raises LedgerError - a ledger that cannot be fully read
   cannot support a deflation claim, so it must never be partially read;
+- every row carries ``row_hash``, the SHA-256 of the rest of the row, so a
+  hand-edited Sharpe or count is detected (the config hash alone would not
+  catch it); the canonical ledger is tracked in git, so history shows edits;
 - trials are identified by the SHA-256 of their canonical config JSON plus a
   data fingerprint; re-running an identical config on identical data is not
   a new trial (it is recorded, but counted once).
@@ -26,7 +29,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-LEDGER_VERSION = 1
+LEDGER_VERSION = 2
+DEFAULT_LEDGER_PATH = Path("research/trial-ledger.jsonl")  # tracked in git
 
 
 class LedgerError(Exception):
@@ -110,6 +114,7 @@ class TrialLedger:
             "recorded_at": (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "note": note,
         }
+        row["row_hash"] = canonical_hash(row)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with self._path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, sort_keys=True) + "\n")
@@ -142,6 +147,19 @@ class TrialLedger:
                 seen.setdefault((record.family, *record.trial_key), record)
         return list(seen.values())
 
+    def require_families(self, families: Sequence[str]) -> None:
+        """Refuse when a family a study must be charged for has no trials here
+        (e.g. a fresh install pointed at an empty ledger): deflating against a
+        partial search history would under-charge the study."""
+        present = {r.family for r in self.records()}
+        missing = sorted(set(families) - present)
+        if missing:
+            raise LedgerError(
+                f"ledger {self._path} has no trials for {missing}; a deflation charge "
+                f"against a partial search history is refused - use the repository's "
+                f"tracked ledger ({DEFAULT_LEDGER_PATH}) or run those studies first"
+            )
+
     def deflation_inputs(self, family: str | Sequence[str]) -> tuple[int, float]:
         """(n_trials, cross-trial variance of per-period Sharpe) for DSR.
 
@@ -165,6 +183,9 @@ def _to_record(row: dict, line_no: int) -> TrialRecord:
     try:
         if row["v"] != LEDGER_VERSION:
             raise LedgerError(f"line {line_no}: unsupported ledger version {row['v']!r}")
+        body = {k: v for k, v in row.items() if k != "row_hash"}
+        if canonical_hash(body) != row["row_hash"]:
+            raise LedgerError(f"line {line_no}: row_hash mismatch: row edited after writing (tampered row)")
         record = TrialRecord(
             family=str(row["family"]),
             config=dict(row["config"]),

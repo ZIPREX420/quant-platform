@@ -58,13 +58,14 @@ from quant_platform.portfolio.research_multisignal import (
     write_bar_csv,
     write_funding_csv,
 )
-from quant_platform.validation.trial_ledger import LedgerError, TrialLedger
+from quant_platform.validation.trial_ledger import DEFAULT_LEDGER_PATH, LedgerError, TrialLedger
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--study", required=True, type=Path)
-    parser.add_argument("--ledger", type=Path, default=Path("reports/research/trial-ledger.jsonl"))
+    parser.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER_PATH,
+                        help="trial ledger (default: the repository's tracked ledger)")
     parser.add_argument("--cache-dir", type=Path, default=Path("data/research/daily"))
     parser.add_argument("--out", type=Path, default=None, help="report path (.md)")
     parser.add_argument("--refresh", action="store_true", help="re-download cached history")

@@ -27,6 +27,7 @@ from quant_platform.data.kraken_spot import (
     KrakenSpotError,
     fetch_last_price,
 )
+from quant_platform.execution.cyclelock import CycleLockBusy
 from quant_platform.portfolio.carry_paper import load_carry_candidate, run_carry_cycle
 from quant_platform.portfolio.paper import PortfolioCycleError
 
@@ -71,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.candidate, args.state_dir / f"{cand.id}-state.json",
                 args.state_dir / "carry-executions.jsonl", KrakenCarryMarket(spot, fut),
                 starting_cash=args.starting_cash)
-    except (PortfolioCycleError, KrakenFuturesError, KrakenSpotError) as exc:
+    except (PortfolioCycleError, KrakenFuturesError, KrakenSpotError, CycleLockBusy) as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
     print(report.summary_line())

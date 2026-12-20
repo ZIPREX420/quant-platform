@@ -304,3 +304,43 @@ def test_replay_reproduces_maker_first_backtest(tmp_path):
     assert sum(r.settled - r.maker_fills for r in result.reports) > 0
     assert s["correlation"] > 0.999
     assert s["replay_total_return"] == pytest.approx(s["backtest_total_return"], abs=2e-3)
+
+
+def test_rejects_non_positive_or_non_finite_starting_cash(tmp_path):
+    """Regression: --starting-cash 0 / -5 / nan used to crash with a traceback."""
+    n = 40
+    client = FakeClient({"AAAUSDT": wiggle_trend(n, 1.01), "BBBUSDT": wiggle_trend(n, 1.01)})
+    for bad in (0.0, -5.0, float("nan"), float("inf")):
+        with pytest.raises(PortfolioCycleError, match="starting cash"):
+            run_portfolio_cycle(candidate(tmp_path), tmp_path / "s.json", tmp_path / "a.jsonl",
+                                client, starting_cash=bad, now=now_for(n))
+    assert not (tmp_path / "s.json").exists()
+
+
+def test_concurrent_run_is_refused_by_the_state_lock(tmp_path):
+    """Regression: two simultaneous runs both decided and one state update was lost."""
+    from quant_platform.execution.cyclelock import CycleLockBusy, cycle_lock
+
+    n = 40
+    client = FakeClient({"AAAUSDT": wiggle_trend(n, 1.01), "BBBUSDT": wiggle_trend(n, 1.01)})
+    with cycle_lock(tmp_path / "state.json"), pytest.raises(CycleLockBusy):
+        run(tmp_path, client, n)
+    assert not (tmp_path / "state.json").exists()
+    assert run(tmp_path, client, n).action in {"rebalanced", "no-trades"}  # lock released
+
+
+def test_no_trades_is_reported_as_such(tmp_path):
+    """Regression: an all-cash decision with zero orders was labelled 'orders-posted'."""
+    n = 40
+    client = FakeClient({"AAAUSDT": wiggle_trend(n, 0.99), "BBBUSDT": wiggle_trend(n, 0.99)})
+    report = run(tmp_path, client, n, cand=maker_candidate(tmp_path))
+    assert report.orders == 0 and report.action == "no-trades"
+    assert "orders 0" in report.summary_line()
+
+
+def test_replay_rejects_impossible_start_date(tmp_path):
+    """Regression: --start 2025-13-45 was accepted and silently replayed."""
+    from quant_platform.portfolio.replay import ReplayError, replay
+
+    with pytest.raises(ReplayError, match="real date"):
+        replay(candidate(tmp_path), None, {}, "2025-13-45", tmp_path / "r")

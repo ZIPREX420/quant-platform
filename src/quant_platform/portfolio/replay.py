@@ -128,14 +128,18 @@ def replay(
     ``state_dir`` must not already hold this candidate's state: a replay
     always starts from a fresh account so it is reproducible.
     """
+    try:
+        datetime.strptime(start, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ReplayError(f"--start must be a real date as YYYY-MM-DD, got {start!r}") from exc
     candidate = load_portfolio_candidate(candidate_path)
     state_dir = Path(state_dir)
     state_path = state_dir / f"{candidate.id}-state.json"
     if state_path.exists():
         raise ReplayError(f"{state_path} exists - replay needs a fresh state directory")
-    missing = set(candidate.universe) - set(rows_by_symbol)
+    missing = sorted(s for s in candidate.universe if not rows_by_symbol.get(s))
     if missing:
-        raise ReplayError(f"no history for {sorted(missing)}")
+        raise ReplayError(f"no cached history rows for {missing}")
     client = HistoricalDailyClient({s: rows_by_symbol[s] for s in candidate.universe})
     days = [d for d in panel.dates if d >= start]
     if len(days) < 3:

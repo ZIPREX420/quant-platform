@@ -42,6 +42,7 @@ from pydantic import (
     model_validator,
 )
 
+from quant_platform.execution.cyclelock import cycle_lock
 from quant_platform.execution.paper import ExecutionMode, PaperAccount, PaperExchange
 from quant_platform.execution.session import AuditRecord, ExecutionAudit
 from quant_platform.portfolio.costs import COST_PRESETS
@@ -223,9 +224,11 @@ class PortfolioCycleReport(BaseModel):
 
     def summary_line(self) -> str:
         w = ", ".join(f"{s}:{v:.2f}" for s, v in self.weights_after.items() if v)
+        settled = f" | settled {self.settled} ({self.maker_fills} maker)" if self.settled else ""
         return (
             f"{self.candidate_id} bar {self.decision_bar} | {self.action} ({self.reason}) "
-            f"| equity {self.equity:.2f} | dd {self.drawdown_pct:.1f}% | {w or 'all cash'}"
+            f"| orders {self.orders}{settled} | equity {self.equity:.2f} "
+            f"| dd {self.drawdown_pct:.1f}% | {w or 'all cash'}"
         )
 
 
@@ -333,6 +336,13 @@ def _settle_pending(
     return keep, settled, maker_fills
 
 
+def validate_starting_cash(starting_cash: float) -> None:
+    if not (math.isfinite(starting_cash) and starting_cash > 0):
+        raise PortfolioCycleError(
+            f"starting cash must be a positive finite amount, got {starting_cash!r}"
+        )
+
+
 def run_portfolio_cycle(
     candidate_path: Path | str,
     state_path: Path | str,
@@ -340,6 +350,23 @@ def run_portfolio_cycle(
     client,
     starting_cash: float = 10_000.0,
     now: datetime | None = None,
+) -> PortfolioCycleReport:
+    """One cycle under an exclusive per-state lock (execution.cyclelock): a
+    concurrent run on the same state refuses with CycleLockBusy instead of
+    racing the read-modify-write of state."""
+    validate_starting_cash(starting_cash)
+    with cycle_lock(state_path):
+        return _run_portfolio_cycle(candidate_path, state_path, audit_path, client,
+                                    starting_cash, now)
+
+
+def _run_portfolio_cycle(
+    candidate_path: Path | str,
+    state_path: Path | str,
+    audit_path: Path | str,
+    client,
+    starting_cash: float,
+    now: datetime | None,
 ) -> PortfolioCycleReport:
     now = now or datetime.now(timezone.utc)
     candidate = load_portfolio_candidate(candidate_path)
@@ -515,5 +542,10 @@ def run_portfolio_cycle(
         raise PortfolioCycleError("invariant violated: negative cash or short spot position")
     if not math.isfinite(account.equity(price)):
         raise PortfolioCycleError("invariant violated: non-finite equity")
-    action = "halted" if halted else ("rebalanced" if immediate else "orders-posted")
+    if halted:
+        action = "halted"
+    elif orders == 0:
+        action = "no-trades"
+    else:
+        action = "rebalanced" if immediate else "orders-posted"
     return finish(action, reason, target, orders, True, halted)

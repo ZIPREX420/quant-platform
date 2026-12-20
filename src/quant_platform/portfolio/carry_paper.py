@@ -28,11 +28,16 @@ from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from quant_platform.execution.cyclelock import cycle_lock
 from quant_platform.execution.paper import ExecutionMode, PaperExchange
 from quant_platform.execution.session import AuditRecord, ExecutionAudit
 from quant_platform.portfolio.carry import NOTIONAL_FRACTION, annualized_funding
 from quant_platform.portfolio.costs import COST_PRESETS
-from quant_platform.portfolio.paper import PortfolioCycleError, PortfolioTracking
+from quant_platform.portfolio.paper import (
+    PortfolioCycleError,
+    PortfolioTracking,
+    validate_starting_cash,
+)
 from quant_platform.risk.engine import OrderRequest, Side
 
 CARRY_STATE_VERSION = 1
@@ -156,9 +161,16 @@ class CarryCycleReport(BaseModel):
 
     def summary_line(self) -> str:
         sig = ", ".join(f"{s}:{'n/a' if v is None else f'{v:.0%}'}" for s, v in self.signals.items())
+        if not sig:
+            sig = ("not evaluated (already decided today)" if self.action == "marked"
+                   else "not evaluated (halted)")
+        moves = ""
+        if self.opened or self.closed:
+            moves = f" | opened {self.opened or '-'} closed {self.closed or '-'}"
+        frozen = f" | frozen {self.frozen}" if self.frozen else ""
         return (f"{self.candidate_id} | {self.action} | equity {self.equity:.2f} | dd "
                 f"{self.drawdown_pct:.2f}% | funding +{self.funding_accrued:.2f} | active "
-                f"{self.active or 'none'} | funding/yr {sig}")
+                f"{self.active or 'none'}{moves}{frozen} | funding/yr {sig}")
 
 
 def _equity(cash: float, pairs: dict[str, CarryPair], spot: dict, mark: dict) -> float:
@@ -174,6 +186,21 @@ def run_carry_cycle(
     market: CarryMarket,
     starting_cash: float = 10_000.0,
     now: datetime | None = None,
+) -> CarryCycleReport:
+    """One cycle under an exclusive per-state lock (execution.cyclelock)."""
+    validate_starting_cash(starting_cash)
+    with cycle_lock(state_path):
+        return _run_carry_cycle(candidate_path, state_path, audit_path, market,
+                                starting_cash, now)
+
+
+def _run_carry_cycle(
+    candidate_path: Path | str,
+    state_path: Path | str,
+    audit_path: Path | str,
+    market: CarryMarket,
+    starting_cash: float,
+    now: datetime | None,
 ) -> CarryCycleReport:
     now = now or datetime.now(timezone.utc)
     stamp_now = now.strftime("%Y-%m-%dT%H:%M")
